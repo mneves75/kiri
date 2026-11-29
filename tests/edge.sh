@@ -314,7 +314,10 @@ limits() {
   t a-read-only-root-refuses-writes-and-tmpfs-takes-them "Read-only ok" '$D run --rm --read-only --tmpfs /scratch alpine:3.21 sh -c "touch /x 2>&1 | grep -o Read-only; touch /scratch/y && echo ok" | tr "\n" " "'
   t a-user-container-is-not-root "1000 denied" '$D run --rm --user 1000:1000 alpine:3.21 sh -c "id -u; cat /etc/shadow >/dev/null 2>&1 && echo READ || echo denied" | tr "\n" " "'
   t the-docker-socket-is-not-in-a-container-by-default "none" '$D run --rm alpine:3.21 sh -c "ls /var/run/docker.sock /run/docker.sock /run/kiri 2>/dev/null; echo none" | head -1'
-  $D rm -f edge-bystander edge-oom >/dev/null 2>&1
+  # Every exec, from the moment it appears in its container, holds only its
+  # own descriptors (the engine's fd 3 is a socket).
+  eq an-exec-starts-holding-only-its-own-descriptors "0" '$D run -d --name edge-ptrace --cap-add SYS_PTRACE alpine:3.21 sh -c "while :; do for p in /proc/[0-9]*; do [ \$p = /proc/\$\$ ] || { [ -S \$p/fd/3 ] && echo \$p >> /tmp/leak; }; done; done" >/dev/null; for i in $(seq 1 40); do $D exec edge-ptrace true; done; $D exec edge-ptrace sh -c "sort -u /tmp/leak 2>/dev/null | wc -l"'
+  $D rm -f edge-bystander edge-oom edge-ptrace >/dev/null 2>&1
 }
 
 crash() {
