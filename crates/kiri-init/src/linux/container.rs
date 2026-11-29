@@ -710,8 +710,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         netns = netns_inode(&joined);
         prepared.net_join = Some(joined);
     }
-    // `--pid container:`: entered by the agent just around the clone (see
-    // below); the fd is the agent's alone, the child closes its copy.
+    // `--pid container:`: joined by a first child of the start (see below).
     let mut pid_join = None;
     if let Some(target) = net_opts::values(spec.net.opts, net_opts::PIDNS).next() {
         let pid = net.pid_join_pid.ok_or_else(|| cleanup(io::Error::other(format!("cannot join PID of a non running container: {target}"))))?;
@@ -799,40 +798,43 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     }
     let args = CloneArgs { flags, exit_signal: libc::SIGCHLD as u64, cgroup: cgroup_fd.as_raw_fd() as u64, ..Default::default() };
 
-    // setns(CLONE_NEWPID) only changes where the agent's children go, so the
-    // child is cloned straight into the other container's PID namespace, as
-    // an exec is, and the agent's own is put back right after.
-    let own_pid_ns = match &pid_join {
-        Some(ns) => {
-            let own = fs::File::open("/proc/self/ns/pid").map_err(cleanup)?;
-            sys::setns(ns.as_raw_fd(), libc::CLONE_NEWPID).map_err(cleanup)?;
-            Some(own)
-        }
-        None => None,
-    };
     // Worked out here, so the child's first step allocates nothing.
-    let close_first = sys::close_ranges(&child_fds(&prepared, &child_io));
+    let keep = child_fds(&prepared, &child_io);
+    let close_first = sys::close_ranges(&keep);
+    // `--pid container:`: a first child, in the agent's PID namespace and
+    // the container's cgroup, joins the other container's PID namespace and
+    // clones the container into it (see `join_pid_child`), so the new
+    // container appears there holding only its own descriptors.
+    let pid_report = pid_join.as_ref().map(|_| sys::pipe()).transpose().map_err(cleanup)?;
+    let join_close = pid_join.as_ref().zip(pid_report.as_ref()).map(|(ns, (_, w))| {
+        let mut k = keep.clone();
+        k.extend([ns.as_raw_fd(), w.as_raw_fd()]);
+        sys::close_ranges(&k)
+    });
+    let first_args = if pid_join.is_some() { CloneArgs { flags: CLONE_INTO_CGROUP, ..args } } else { CloneArgs { ..args } };
     // SAFETY: the agent is single-threaded, as clone3 without CLONE_VM needs.
-    let cloned = unsafe { sys::clone3(&args) };
+    let cloned = unsafe { sys::clone3(&first_args) };
     if let Ok(c) = &cloned
         && c.pid == 0
     {
-        container_child(&prepared, &rootfs_c, &child_io, &close_first, !c.into_cgroup);
-    }
-    let restored = own_pid_ns.map_or(Ok(()), |own| sys::setns(own.as_raw_fd(), libc::CLONE_NEWPID));
-    drop(pid_join);
-    let cloned = cloned.map_err(cleanup)?;
-    let pid = cloned.pid;
-    if let Err(e) = restored {
-        // The agent's next children would land in the other container: a
-        // start that cannot undo that is not one to go on with.
-        // SAFETY: killing and reaping the child we just cloned.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        let start = |fallback: bool| -> ! { container_child(&prepared, &rootfs_c, &child_io, &close_first, fallback) };
+        match (&pid_join, &pid_report, &join_close) {
+            (Some(ns), Some((_, w)), Some(close)) => {
+                let h = Handoff { pid_ns: ns, pid_w: w, close_first: close };
+                join_pid_child(&h, flags & !CLONE_INTO_CGROUP, report_fd(&child_io), start)
+            }
+            _ => start(!c.into_cgroup),
         }
-        return Err(cleanup(e));
     }
+    let cloned = cloned.map_err(cleanup)?;
+    let mut pid = cloned.pid;
+    if let (Some(ns), Some((r, w))) = (&pid_join, pid_report) {
+        drop(w);
+        // Ended without a pid: it failed and said why, and the start fails
+        // on it below (its root never comes).
+        pid = take_handoff(pid, &r, ns, HANDOFF_WAIT).map_err(cleanup)?;
+    }
+    drop(pid_join);
     // The child holds its own copy of the write end: only then does closing
     // it (the child exiting early) read as EOF here.
     drop(prepared.root_ready.take());
@@ -1237,6 +1239,12 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no command to run"));
     }
     valid_id(spec.exec_id)?;
+    // A paused container's processes stay frozen, and so would the exec: it
+    // is refused, as Docker refuses it, also when the pause came just now.
+    if fs::read(paths.cgroup.join(spec.container_id).join("cgroup.freeze")).is_ok_and(|v| v.first() == Some(&b'1')) {
+        let short = spec.container_id.get(..12).unwrap_or(spec.container_id);
+        return Err(io::Error::other(format!("container {short} is paused, unpause the container before exec")));
+    }
     let ns = |name: &str| fs::File::open(format!("/proc/{target_pid}/ns/{name}"));
     let target_pid_ns = ns("pid")?;
     let namespaces = [
@@ -1274,19 +1282,14 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile
         ..Default::default()
     };
 
-    // The first child stays in the agent's PID namespace while it joins the
-    // container's other namespaces and closes the agent's descriptors. Only
-    // then does it clone the exec itself into the container's PID
-    // namespace, as the agent's own child (CLONE_PARENT), and report its
-    // pid on `pid_w`: an exec appears in its container holding only its own
-    // descriptors, in the container's root, as runc's init does. Worked out
+    // The first child sets the exec up outside the container's PID
+    // namespace and hands it over on `pid_w` (see `exec_child`). Worked out
     // here, so the children allocate nothing for it.
     let (pid_r, pid_w) = sys::pipe()?;
     let mut keep = child_fds(&prepared, &child_io);
-    let close_exec = sys::close_ranges(&keep);
     keep.extend([target_pid_ns.as_raw_fd(), pid_w.as_raw_fd()]);
     let close_first = sys::close_ranges(&keep);
-    let handoff = Handoff { pid_ns: &target_pid_ns, pid_w: &pid_w, close_first: &close_first, close_exec: &close_exec };
+    let handoff = Handoff { pid_ns: &target_pid_ns, pid_w: &pid_w, close_first: &close_first };
     // SAFETY: the agent is single-threaded, as clone3 without CLONE_VM needs.
     let mut cloned = unsafe { sys::clone3(&args) };
     // A container that manages its own cgroups (Docker in Docker, BuildKit)
@@ -1330,24 +1333,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile
     }
     drop(cgroup_go);
     drop(cgroup_fd);
-    // The exec's pid, once the first child has cloned it. Without one, the
-    // first child failed before the exec existed and said why on the exec's
-    // stderr: it is the exec, and ends as one that could not start. Its part
-    // is done once it has reported, or it is stuck (a frozen cgroup): either
-    // way it is killed and reaped here, so the agent never waits on it.
-    let reported = exec_pid(&pid_r, EXEC_HANDOFF_WAIT);
-    if !matches!(reported, Ok(None)) {
-        // SAFETY: killing and reaping the first child we cloned.
-        unsafe {
-            libc::kill(first, libc::SIGKILL);
-            while libc::waitpid(first, std::ptr::null_mut(), 0) < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
-        }
-    }
-    let pid = match reported? {
-        Some(pid) if is_exec_of(pid, first, &target_pid_ns) => pid,
-        Some(pid) => return Err(io::Error::other(format!("the exec reported pid {pid}, which is not its own"))),
-        None => first,
-    };
+    let pid = take_handoff(first, &pid_r, &target_pid_ns, HANDOFF_WAIT)?;
     let (stdin, stdout, stderr) = finish_stdio(parent_io, child_io).map_err(|e| {
         // SAFETY: killing and reaping the child we just cloned so a failed or
         // timed-out TTY setup never leaks a stuck or zombie process (#948).
@@ -3232,27 +3218,23 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio, close_first: &[
     finish_child(p, io, true)
 }
 
-/// Runs in the cloned child of an exec: joins the container's remaining
-/// namespaces (the PID namespace was set before clone), then execs.
-/// `fallback`: clone3 was blocked, so it waits until the agent has moved it
-/// into the container's cgroup.
-/// What an exec's first child needs to hand over to the exec itself (see
-/// `exec`): the container's PID namespace, the pipe it reports the exec's
-/// pid on, and the descriptors each of them closes first.
+/// What the first child of an exec, or of a start with `--pid container:`,
+/// needs to hand the process over (see `exec` and `spawn`): the PID
+/// namespace to clone it into, the pipe it reports its pid on, and the
+/// descriptors it closes first.
 struct Handoff<'a> {
     pid_ns: &'a fs::File,
     pid_w: &'a OwnedFd,
     close_first: &'a [(libc::c_uint, libc::c_uint)],
-    close_exec: &'a [(libc::c_uint, libc::c_uint)],
 }
 
-/// The longest an exec's first child may take to join its container and
-/// clone the exec: a few system calls, unless its cgroup is frozen.
-const EXEC_HANDOFF_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The longest a first child may take to clone the process it hands over:
+/// a few system calls, unless its cgroup is frozen.
+const HANDOFF_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The exec's pid, as its first child reported it on `pid_r`; `None` when
-/// that child ended first, an error when it said nothing within `wait`.
-fn exec_pid(pid_r: &OwnedFd, wait: std::time::Duration) -> io::Result<Option<libc::pid_t>> {
+/// The pid a first child reported on `pid_r`; `None` when that child ended
+/// first, an error when it said nothing within `wait`.
+fn handoff_pid(pid_r: &OwnedFd, wait: std::time::Duration) -> io::Result<Option<libc::pid_t>> {
     let deadline = std::time::Instant::now() + wait;
     let mut b = [0u8; std::mem::size_of::<libc::pid_t>()];
     let mut got = 0;
@@ -3262,7 +3244,7 @@ fn exec_pid(pid_r: &OwnedFd, wait: std::time::Duration) -> io::Result<Option<lib
         let mut pfd = libc::pollfd { fd: pid_r.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: one valid pollfd.
         match unsafe { libc::poll(&mut pfd, 1, left) } {
-            0 => return Err(io::Error::new(io::ErrorKind::TimedOut, "the exec did not start in its container")),
+            0 => return Err(io::Error::new(io::ErrorKind::TimedOut, "the process did not start in its container")),
             n if n < 0 => {
                 let e = io::Error::last_os_error();
                 if e.kind() != io::ErrorKind::Interrupted {
@@ -3289,13 +3271,20 @@ fn exec_pid(pid_r: &OwnedFd, wait: std::time::Duration) -> io::Result<Option<lib
     Ok(Some(libc::pid_t::from_ne_bytes(b)).filter(|&pid| pid > 0))
 }
 
-/// Whether `pid` can be the exec that `first` cloned: a child of this
-/// agent other than `first`, in the container's PID namespace (`pid_ns`).
-fn is_exec_of(pid: libc::pid_t, first: libc::pid_t, pid_ns: &fs::File) -> bool {
+/// Whether `pid` can be the process that `first` cloned: a child of this
+/// agent other than `first`, in the PID namespace `pid_ns`. Also when it
+/// has already ended: an unreaped child keeps both.
+fn is_handoff_of(pid: libc::pid_t, first: libc::pid_t, pid_ns: &fs::File) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let parent = fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|s| s.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(1).and_then(|p| p.parse::<libc::pid_t>().ok())));
+    // The name in parentheses can hold any byte, `)` and invalid UTF-8
+    // among them: the fields after it start after the last `)`.
+    let stat = fs::read(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let parent = stat
+        .iter()
+        .rposition(|&b| b == b')')
+        .and_then(|i| std::str::from_utf8(&stat[i + 1..]).ok())
+        .and_then(|rest| rest.split_whitespace().nth(1))
+        .and_then(|p| p.parse::<libc::pid_t>().ok());
     let same_ns = match (fs::metadata(format!("/proc/{pid}/ns/pid")), pid_ns.metadata()) {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
         _ => false,
@@ -3303,6 +3292,51 @@ fn is_exec_of(pid: libc::pid_t, first: libc::pid_t, pid_ns: &fs::File) -> bool {
     pid != first && parent == Some(std::process::id() as libc::pid_t) && same_ns
 }
 
+/// Kills and reaps a child of the agent.
+fn kill_and_reap(pid: libc::pid_t) {
+    // SAFETY: killing and reaping a child this agent cloned and owns.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        while libc::waitpid(pid, std::ptr::null_mut(), 0) < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
+    }
+}
+
+/// The process `first` handed over on `pid_r`, into `pid_ns`. `first` is
+/// killed and reaped here once it has reported, or once it is stuck (a
+/// frozen cgroup), so the agent never waits on it. One that ended without
+/// a pid failed before the clone and said why: it is the process, and ends
+/// as one that could not start. On an error nothing it reported is left.
+fn take_handoff(first: libc::pid_t, pid_r: &OwnedFd, pid_ns: &fs::File, wait: std::time::Duration) -> io::Result<libc::pid_t> {
+    let reported = handoff_pid(pid_r, wait);
+    if matches!(reported, Ok(None)) {
+        return Ok(first);
+    }
+    kill_and_reap(first);
+    match reported {
+        Ok(Some(pid)) if is_handoff_of(pid, first, pid_ns) => Ok(pid),
+        Ok(Some(pid)) => Err(io::Error::other(format!("pid {pid} was reported, which is not the new process"))),
+        Ok(None) => Ok(first),
+        Err(e) => {
+            // It may have cloned and reported just as the wait ran out.
+            if let Ok(Some(pid)) = handoff_pid(pid_r, std::time::Duration::ZERO)
+                && is_handoff_of(pid, first, pid_ns)
+            {
+                kill_and_reap(pid);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The first child of an exec (see `exec`). In the agent's PID namespace,
+/// it joins the container's other namespaces, closes all but what the exec
+/// needs and sets the exec up down to its user, capabilities and seccomp
+/// filter, which a clone keeps. Only then does it clone the exec into the
+/// container's PID namespace, as the agent's own child (CLONE_PARENT),
+/// report its pid and exit: the exec appears in its container holding only
+/// its own descriptors and privileges, in the container's root.
+/// `fallback`: clone3 was blocked, so it waits until the agent has moved it
+/// into the container's cgroup.
 fn exec_child(p: &Prepared, namespaces: &[(fs::File, libc::c_int)], io: &ChildStdio, fallback: bool, h: &Handoff<'_>) -> ! {
     let err = report_fd(io);
     if fallback
@@ -3322,18 +3356,21 @@ fn exec_child(p: &Prepared, namespaces: &[(fs::File, libc::c_int)], io: &ChildSt
     sys::close_now(h.close_first);
     // Changes only where this process's children go.
     sys::setns(h.pid_ns.as_raw_fd(), libc::CLONE_NEWPID).unwrap_or_else(|e| child_fail(err, "join container", e));
-    // CLONE_PARENT takes the exit signal of this process's own clone, and
-    // clone3 refuses one of its own with it.
-    let args = CloneArgs { flags: libc::CLONE_PARENT as u64, ..Default::default() };
+    // SAFETY: this process's own copy, not used again.
+    unsafe { libc::close(h.pid_ns.as_raw_fd()) };
+    stdio_up(io, false);
+    let (uid, late_profile) = drop_privileges(p, false);
     // SAFETY: this process is a clone of the agent's one thread, so it is
     // single-threaded too.
-    match unsafe { sys::clone3(&args) } {
-        Ok(c) if c.pid == 0 => {
-            sys::close_now(h.close_exec);
-            finish_child(p, io, false)
+    match unsafe { sys::clone_parent() } {
+        Ok(0) => {
+            // `pid_w` and the copies of the standard streams go here.
+            sys::close_from(3);
+            session(io);
+            run_program(p, false, uid, late_profile)
         }
-        Ok(c) => {
-            let b = c.pid.to_ne_bytes();
+        Ok(pid) => {
+            let b = pid.to_ne_bytes();
             // SAFETY: writing a valid buffer to a pipe we hold, then exiting
             // without unwinding, as a child between clone and exec does.
             unsafe {
@@ -3341,7 +3378,35 @@ fn exec_child(p: &Prepared, namespaces: &[(fs::File, libc::c_int)], io: &ChildSt
                 libc::_exit(0)
             }
         }
-        Err(e) => child_fail(err, "join container", e),
+        Err(e) => child_fail(2, "start", e),
+    }
+}
+
+/// The first child of a start with `--pid container:` (see `spawn`): joins
+/// that PID namespace after closing all but what the container needs, then
+/// clones the container into it with `flags`, as the agent's own child
+/// (CLONE_PARENT), reports its pid and exits. `start` runs in the clone,
+/// told whether clone3 was blocked.
+fn join_pid_child(h: &Handoff<'_>, flags: u64, err: RawFd, start: impl FnOnce(bool) -> !) -> ! {
+    sys::close_now(h.close_first);
+    sys::setns(h.pid_ns.as_raw_fd(), libc::CLONE_NEWPID).unwrap_or_else(|e| child_fail(err, "join PID namespace", e));
+    // SAFETY: this process's own copy, not used again.
+    unsafe { libc::close(h.pid_ns.as_raw_fd()) };
+    // CLONE_PARENT takes the exit signal this process was cloned with, and
+    // clone3 refuses one of its own with it.
+    let args = CloneArgs { flags: flags | libc::CLONE_PARENT as u64, ..Default::default() };
+    // SAFETY: a clone of the agent's one thread, so single-threaded too.
+    match unsafe { sys::clone3(&args) } {
+        Ok(c) if c.pid == 0 => start(!c.into_cgroup),
+        Ok(c) => {
+            let b = c.pid.to_ne_bytes();
+            // SAFETY: as in `exec_child`.
+            unsafe {
+                libc::write(h.pid_w.as_raw_fd(), b.as_ptr().cast(), b.len());
+                libc::_exit(0)
+            }
+        }
+        Err(e) => child_fail(err, "start", e),
     }
 }
 
@@ -3358,8 +3423,24 @@ fn bind_console(slave: &OwnedFd) {
 
 /// The part containers and execs share: standard streams, capabilities,
 /// user, working directory, exec. `console`: a container's own start, whose
-/// terminal also becomes its /dev/console (an exec's doesn't).
+/// terminal also becomes its /dev/console (an exec's doesn't). An exec runs
+/// the same steps, split between two processes (see `exec_child`).
 fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
+    stdio_up(io, console);
+    session(io);
+    let (uid, late_profile) = drop_privileges(p, console);
+    // The child holds a copy of every descriptor the agent had open, the
+    // container's cgroup directory among them. Only stdio is needed from
+    // here, so the rest go before the chdir: a working directory of
+    // `/proc/self/fd/N` (an image's WORKDIR, `-w`) would otherwise leave
+    // the process in a directory outside its root (CVE-2024-21626 in runc).
+    sys::close_from(3);
+    run_program(p, console, uid, late_profile)
+}
+
+/// The container's terminal or pipes as 0, 1 and 2. `console`: as in
+/// `finish_child`.
+fn stdio_up(io: &ChildStdio, console: bool) {
     let err = report_fd(io);
     let fail = |what: &str, e: io::Error| -> ! { child_fail(err, what, e) };
 
@@ -3376,12 +3457,9 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
             if console {
                 bind_console(&slave);
             }
-            // SAFETY: new session with the pty as its controlling terminal,
-            // then the pty as all three standard streams.
+            // SAFETY: the pty as all three standard streams.
             unsafe {
-                libc::setsid();
-                if libc::ioctl(slave.as_raw_fd(), libc::TIOCSCTTY as libc::Ioctl, 0) != 0
-                    || libc::dup2(slave.as_raw_fd(), 0) < 0
+                if libc::dup2(slave.as_raw_fd(), 0) < 0
                     || libc::dup2(slave.as_raw_fd(), 1) < 0
                     || libc::dup2(slave.as_raw_fd(), 2) < 0
                 {
@@ -3392,12 +3470,6 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
         ChildStdio::Pipes { stdin, stdout, stderr } => {
             // SAFETY: plain descriptor operations on descriptors we own.
             unsafe {
-                // A session of its own, as runc gives every container and
-                // exec. Otherwise it stays in the agent's process group, which
-                // on a Linux host is the daemon's too: Apache's prefork stop
-                // (killpg(getpgrp(), SIGTERM)) then reached `kiri daemon`, and
-                // systemd took the whole engine down with it (#191).
-                libc::setsid();
                 let input = match stdin {
                     Some(fd) => fd.as_raw_fd(),
                     None => libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY),
@@ -3408,7 +3480,28 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
             }
         }
     }
+}
 
+/// A session of its own, as runc gives every container and exec, with the
+/// terminal (on 0) as its controlling terminal. Without one it stays in the
+/// agent's process group, which on a Linux host is the daemon's too:
+/// Apache's prefork stop (killpg(getpgrp(), SIGTERM)) then reached `kiri
+/// daemon`, and systemd took the whole engine down with it (#191).
+fn session(io: &ChildStdio) {
+    // SAFETY: plain calls on this process and its own standard input.
+    unsafe {
+        libc::setsid();
+        if matches!(io, ChildStdio::Tty { .. }) && libc::ioctl(0, libc::TIOCSCTTY as libc::Ioctl, 0) != 0 {
+            child_fail(2, "terminal", io::Error::last_os_error());
+        }
+    }
+}
+
+/// Limits, capabilities, AppArmor, no-new-privileges, seccomp, groups and
+/// user, as the program is to run with them: what a clone of this process
+/// keeps too. Returns the user, and whether the container's own seccomp
+/// profile is still to come, right before execve.
+fn drop_privileges(p: &Prepared, console: bool) -> (libc::uid_t, bool) {
     // From here on stderr is the container's own (the pipe or the terminal),
     // which is where the user will see why a start failed.
     let fail = |what: &str, e: io::Error| -> ! { child_fail(2, what, e) };
@@ -3485,12 +3578,6 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     // The user's group, /etc/group memberships and --group-add, as Docker gives them.
     let groups = super::hostopts::supplementary_groups(&p.user, uid, gid, &p.host.groups).unwrap_or_else(|e| fail("groups", e));
     give_stdio([0, 1, 2], uid).unwrap_or_else(|e| fail("stdio", e));
-    // The child holds a copy of every descriptor the agent had open, the
-    // container's cgroup directory among them. Only stdio is needed from
-    // here, so the rest go before the chdir: a working directory of
-    // `/proc/self/fd/N` (an image's WORKDIR, `-w`) would otherwise leave
-    // the process in a directory outside its root (CVE-2024-21626 in runc).
-    sys::close_from(3);
     // SAFETY: plain id-setting syscalls; `groups` outlives setgroups.
     unsafe {
         if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
@@ -3500,6 +3587,13 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     // Explicitly reduce CapEff/CapPrm/CapInh via capset(2) before chdir,
     // pid1::run() (--init never execs), or execve() (`SEC-V-02`).
     apply_effective_caps(uid, p.privileged, p.caps).unwrap_or_else(|e| fail("capabilities", e));
+    (uid, late_profile)
+}
+
+/// Working directory, environment and execve, once only 0, 1 and 2 are
+/// open.
+fn run_program(p: &Prepared, console: bool, uid: libc::uid_t, late_profile: bool) -> ! {
+    let fail = |what: &str, e: io::Error| -> ! { child_fail(2, what, e) };
     // SAFETY: valid NUL-terminated path in the container root.
     unsafe {
         if libc::chdir(p.cwd.as_ptr()) != 0 {
@@ -5469,20 +5563,20 @@ mod tests {
         let b = 4242i32.to_ne_bytes();
         write(&w, &b[..1]);
         write(&w, &b[1..]);
-        assert_eq!(super::exec_pid(&r, Duration::from_secs(1)).unwrap(), Some(4242));
+        assert_eq!(super::handoff_pid(&r, Duration::from_secs(1)).unwrap(), Some(4242));
         // The first child ended without one: the end, not an error.
         let (r, w) = super::sys::pipe().unwrap();
         drop(w);
-        assert_eq!(super::exec_pid(&r, Duration::from_secs(1)).unwrap(), None);
+        assert_eq!(super::handoff_pid(&r, Duration::from_secs(1)).unwrap(), None);
         // Half a pid and then the end is no pid either.
         let (r, w) = super::sys::pipe().unwrap();
         write(&w, &b[..2]);
         drop(w);
-        assert_eq!(super::exec_pid(&r, Duration::from_secs(1)).unwrap(), None);
+        assert_eq!(super::handoff_pid(&r, Duration::from_secs(1)).unwrap(), None);
         // A first child that never says anything (a frozen cgroup) ends the wait.
         let (r, _held) = super::sys::pipe().unwrap();
         let began = Instant::now();
-        let err = super::exec_pid(&r, Duration::from_millis(30)).unwrap_err();
+        let err = super::handoff_pid(&r, Duration::from_millis(30)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
         assert!(began.elapsed() < Duration::from_secs(2));
     }
@@ -5492,16 +5586,70 @@ mod tests {
         let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
         let pid = child.id() as libc::pid_t;
         let own = std::fs::File::open("/proc/self/ns/pid").unwrap();
-        assert!(super::is_exec_of(pid, 0, &own));
+        assert!(super::is_handoff_of(pid, 0, &own));
         // Not the first child itself.
-        assert!(!super::is_exec_of(pid, pid, &own));
+        assert!(!super::is_handoff_of(pid, pid, &own));
         // Not a process that is no child of this one.
-        assert!(!super::is_exec_of(std::process::id() as libc::pid_t, 0, &own));
+        assert!(!super::is_handoff_of(std::process::id() as libc::pid_t, 0, &own));
         // Not one in another PID namespace.
         let net = std::fs::File::open("/proc/self/ns/net").unwrap();
-        assert!(!super::is_exec_of(pid, 0, &net));
+        assert!(!super::is_handoff_of(pid, 0, &net));
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn a_handed_over_process_is_found_whatever_its_name() {
+        // A program may name itself with any bytes, `)` and invalid UTF-8
+        // among them, and does so before the agent looks.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "printf '\\377) 1 2 3' >> /proc/$$/comm; sleep 5 & wait"])
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let renamed = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::fs::read(format!("/proc/{pid}/comm")).is_ok_and(|c| c.first() == Some(&0xff))
+        });
+        assert!(renamed, "the child did not rename itself");
+        let own = std::fs::File::open("/proc/self/ns/pid").unwrap();
+        assert!(super::is_handoff_of(pid, 0, &own));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn a_first_child_that_never_reports_is_ended() {
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+        let own = std::fs::File::open("/proc/self/ns/pid").unwrap();
+        // Says nothing and holds the pipe (a frozen cgroup): an error, and
+        // the first child is gone, reaped.
+        let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let first = child.id() as libc::pid_t;
+        let (r, _held) = super::sys::pipe().unwrap();
+        let err = super::take_handoff(first, &r, &own, Duration::from_millis(30)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        // SAFETY: asking about a child pid without waiting.
+        assert_eq!(unsafe { libc::waitpid(first, std::ptr::null_mut(), libc::WNOHANG) }, -1, "the first child was not reaped");
+        // Ends without a pid (it failed and said why): it is the process,
+        // left for the agent to reap with its exit status.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let first = child.id() as libc::pid_t;
+        let (r, w) = super::sys::pipe().unwrap();
+        drop(w);
+        assert_eq!(super::take_handoff(first, &r, &own, Duration::from_secs(1)).unwrap(), first);
+        assert!(child.wait().unwrap().success());
+        // A pid that is not one of its clones: refused, the first child ended.
+        let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let first = child.id() as libc::pid_t;
+        let (r, w) = super::sys::pipe().unwrap();
+        let b = (std::process::id() as libc::pid_t).to_ne_bytes();
+        // SAFETY: writing a valid buffer to a pipe we hold.
+        assert_eq!(unsafe { libc::write(w.as_raw_fd(), b.as_ptr().cast(), b.len()) }, 4);
+        assert!(super::take_handoff(first, &r, &own, Duration::from_secs(1)).is_err());
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::waitpid(first, std::ptr::null_mut(), libc::WNOHANG) }, -1, "the first child was not reaped");
     }
 
     #[test]

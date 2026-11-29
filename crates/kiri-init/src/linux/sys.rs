@@ -614,20 +614,7 @@ pub fn one_line(s: &str) -> String {
 /// closes them only at execve, and until then one is still a way out of the
 /// container (a working directory of `/proc/self/fd/N`).
 pub fn close_from(first: RawFd) {
-    // SAFETY: closing descriptors in this process; nothing is used after.
-    unsafe {
-        if libc::syscall(libc::SYS_close_range, first as libc::c_uint, libc::c_uint::MAX, 0) == 0 {
-            return;
-        }
-        // close_range is Linux 5.9+; older kernels close one at a time.
-        let max = match libc::sysconf(libc::_SC_OPEN_MAX) {
-            n if n > 0 => n.min(1 << 20) as RawFd,
-            _ => 1 << 16,
-        };
-        for fd in first..max {
-            libc::close(fd);
-        }
-    }
+    close_now(&[(first as libc::c_uint, libc::c_uint::MAX)]);
 }
 
 /// Whether the current directory is inside this process's root. The kernel
@@ -813,15 +800,49 @@ pub fn close_ranges(keep: &[RawFd]) -> Vec<(libc::c_uint, libc::c_uint)> {
     out
 }
 
-/// Closes the ranges `close_ranges` gave, without allocating. Before Linux
-/// 5.9 there is no close_range, and the descriptors stay open, as they
-/// always did before.
+/// Closes the ranges `close_ranges` gave, without allocating. Where
+/// close_range fails (Linux before 5.9, or a seccomp filter refusing it),
+/// each descriptor of the range is closed in turn.
 pub fn close_now(ranges: &[(libc::c_uint, libc::c_uint)]) {
     for &(first, last) in ranges {
         // SAFETY: closing descriptors of this process, which the caller
         // no longer uses.
-        unsafe { libc::syscall(libc::SYS_close_range, first, last, 0) };
+        if unsafe { libc::syscall(libc::SYS_close_range, first, last, 0) } != 0 {
+            close_each(first, last);
+        }
     }
+}
+
+/// Closes `first..=last` one at a time, up to the highest descriptor this
+/// process can have.
+fn close_each(first: libc::c_uint, last: libc::c_uint) {
+    // SAFETY: sysconf has no preconditions.
+    let max = match unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } {
+        n if n > 0 => n.min(1 << 20) as libc::c_uint,
+        _ => 1 << 16,
+    };
+    for fd in first..=last.min(max.saturating_sub(1)) {
+        // SAFETY: as in `close_now`.
+        unsafe { libc::close(fd as RawFd) };
+    }
+}
+
+/// clone(2) with CLONE_PARENT only: the child is a sibling of this
+/// process, a child of its parent, which gets the exit signal this process
+/// was cloned with. clone(2), not clone3: Docker's seccomp profile answers
+/// clone3 with ENOSYS for a container without CAP_SYS_ADMIN and lets clone
+/// through without namespace flags. Returns 0 in the child.
+///
+/// # Safety
+/// As `clone3`: the caller must be single-threaded.
+pub unsafe fn clone_parent() -> io::Result<libc::pid_t> {
+    // SAFETY: as in `clone3`'s fallback: no stack, tls or tid arguments.
+    let ret = unsafe { libc::syscall(libc::SYS_clone, libc::CLONE_PARENT as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) };
+    if ret < 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(e.kind(), format!("clone: {e}")));
+    }
+    Ok(ret as libc::pid_t)
 }
 
 pub fn resize_pty(fd: RawFd, rows: u16, cols: u16) {
@@ -879,9 +900,16 @@ mod tests {
         // Standard streams are never closed; order and repeats don't matter.
         assert_eq!(super::close_ranges(&[9, 2, 4, 9, 5, 0]), vec![(3, 3), (6, 8), (10, all)]);
         assert_eq!(super::close_ranges(&[3]), vec![(4, all)]);
-        // The real thing, in a child of its own: the kept ones stay open,
-        // the rest are closed. Forked from a test with threads, so the
-        // child only makes system calls (the ranges are worked out first).
+        // The real thing, in a child of its own, with close_range and with
+        // the one-at-a-time fallback for where close_range fails.
+        kept_stay_open(super::close_now);
+        kept_stay_open(|ranges| ranges.iter().for_each(|&(first, last)| super::close_each(first, last)));
+    }
+
+    /// In a child of its own: the kept ones stay open, the rest are closed.
+    /// Forked from a test with threads, so the child only makes system
+    /// calls (the ranges are worked out first).
+    fn kept_stay_open(close: fn(&[(libc::c_uint, libc::c_uint)])) {
         let (unrelated, unrelated_w) = super::pipe().unwrap();
         let (kept, kept_w) = super::pipe().unwrap();
         let (report, report_w) = super::pipe().unwrap();
@@ -895,7 +923,7 @@ mod tests {
             let pid = libc::fork();
             assert!(pid >= 0);
             if pid == 0 {
-                super::close_now(&ranges);
+                close(&ranges);
                 let open = |fd| libc::fcntl(fd, libc::F_GETFD) >= 0;
                 let mut ok = keep.iter().all(|&fd| open(fd)) && (0..3).all(open);
                 ok &= check.iter().all(|&fd| !open(fd));
