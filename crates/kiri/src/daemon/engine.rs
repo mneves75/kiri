@@ -1716,6 +1716,16 @@ fn read_records(path: &std::path::Path) -> io::Result<Records> {
 /// A container's healthcheck while it has one: its `State.Health`, and
 /// whether a monitor thread is probing. `epoch` changes whenever the monitor
 /// should stop, so a thread that sees a different one quits.
+/// The containers' health, borrowed from the state it was read with.
+#[derive(Clone, Copy)]
+pub struct HealthView<'a>(&'a HashMap<String, HealthRun>);
+
+impl<'a> HealthView<'a> {
+    pub fn get(&self, id: &str) -> Option<&'a super::health::Health> {
+        self.0.get(id).map(|h| &h.health)
+    }
+}
+
 #[derive(Debug, Default)]
 struct HealthRun {
     health: super::health::Health,
@@ -1723,8 +1733,21 @@ struct HealthRun {
     monitoring: bool,
 }
 
+pub(super) struct ImagesJsonCache {
+    pub list: Arc<Vec<Image>>,
+    pub legacy_none: bool,
+    pub legacy_virtual_size: bool,
+    pub body: Arc<[u8]>,
+}
+
+/// `(state rev, network rev, all, limit, unix second)`.
+pub(super) type ContainersJsonKey = (u64, u64, bool, Option<usize>, i64);
+
 #[derive(Default)]
 struct State {
+    /// Bumped on every write lock (`Engine::lock`), so a reader can tell that
+    /// nothing changed since it last looked.
+    rev: u64,
     vm_recovery_at: Option<std::time::Instant>,
     /// VM crashes in a row (none lasted VM_STABLE): the recovery delay.
     vm_crashes: u32,
@@ -1915,7 +1938,15 @@ pub struct Engine {
     /// `system df`, so a listing does not read every config from disk.
     /// Configs are content-addressed, so an entry never goes stale; entries
     /// of images no longer stored are dropped on the next listing.
-    image_labels: Mutex<HashMap<String, serde_json::Value>>,
+    image_labels: Mutex<HashMap<String, Arc<serde_json::Value>>>,
+    /// The last unfiltered `/images/json` body. It is keyed on the image
+    /// list snapshot itself (held, so its address cannot be reused) and the
+    /// two API-version switches that change the rows.
+    pub(super) images_json_cache: Mutex<Option<ImagesJsonCache>>,
+    /// The last unfiltered `/containers/json` body, keyed on the state and
+    /// network revisions, `all`, `limit` and the second it was built in
+    /// (rows hold "Up N seconds" statuses).
+    pub(super) containers_json_cache: Mutex<Option<(ContainersJsonKey, Arc<[u8]>)>>,
     /// The running VM's uplink status for `/info` and `kiri diag report` (#435).
     uplink: Mutex<serde_json::Value>,
     /// Persisted and short-TTL cached volume byte sizes (`GET /kiri/volumes/sizes`
@@ -2100,6 +2131,8 @@ impl Engine {
             k8s_routes: Mutex::new(None),
             k8s_fwd: Mutex::new(HashMap::new()),
             image_labels: Mutex::new(HashMap::new()),
+            images_json_cache: Mutex::new(None),
+            containers_json_cache: Mutex::new(None),
             uplink: Mutex::new(serde_json::Value::Null),
             volume_sizes_cache,
         });
@@ -3191,7 +3224,9 @@ impl Engine {
     }
 
     fn lock(&self) -> RwLockWriteGuard<'_, State> {
-        self.state.write().unwrap_or_else(|e| e.into_inner())
+        let mut g = self.state.write().unwrap_or_else(|e| e.into_inner());
+        g.rev = g.rev.wrapping_add(1);
+        g
     }
 
     fn notify_changed(&self) {
@@ -4006,16 +4041,20 @@ impl Engine {
     /// time it is seen, and entries for images not in the list are dropped.
     /// An image without labels has `{}`, as Docker's image list and
     /// `system df` rows show it (image inspect shows `null`).
-    pub fn image_labels(&self, images: &[Image]) -> Vec<serde_json::Value> {
+    /// The flag is false when a config could not be read, so a caller that
+    /// caches what it builds from the labels must not keep that result.
+    pub(super) fn image_labels_shared(&self, images: &[Image]) -> (Vec<Arc<serde_json::Value>>, bool) {
         let mut cache = self.image_labels.lock().unwrap_or_else(|e| e.into_inner());
+        let empty = Arc::new(serde_json::json!({}));
+        let mut complete = true;
         // Rebuilt from the list each time, which drops removed images.
         let mut old = std::mem::take(&mut *cache);
-        images
+        let labels = images
             .iter()
             .map(|i| {
                 let digest = &i.config_digest;
                 if let Some(labels) = cache.get(digest) {
-                    return labels.clone();
+                    return Arc::clone(labels);
                 }
                 let labels = match old.remove(digest) {
                     Some(labels) => labels,
@@ -4023,18 +4062,24 @@ impl Engine {
                         // Not kept when the config could not be read, so a
                         // passing read error does not stick.
                         let Some(cfg) = self.store.read_config(digest).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
-                            return serde_json::json!({});
+                            complete = false;
+                            return Arc::clone(&empty);
                         };
                         match super::api::image_labels_from(&cfg) {
-                            serde_json::Value::Null => serde_json::json!({}),
-                            labels => labels,
+                            serde_json::Value::Null => Arc::clone(&empty),
+                            labels => Arc::new(labels),
                         }
                     }
                 };
-                cache.insert(digest.clone(), labels.clone());
+                cache.insert(digest.clone(), Arc::clone(&labels));
                 labels
             })
-            .collect()
+            .collect();
+        (labels, complete)
+    }
+
+    pub fn image_labels(&self, images: &[Image]) -> Vec<serde_json::Value> {
+        self.image_labels_shared(images).0.into_iter().map(|v| (*v).clone()).collect()
     }
 
     /// The IDs of the images that `docker ps --filter ancestor=` values name.
@@ -5121,7 +5166,9 @@ impl Engine {
     }
 
     fn lock_networks(&self) -> RwLockWriteGuard<'_, Networks> {
-        self.networks.write().unwrap_or_else(|e| e.into_inner())
+        let mut g = self.networks.write().unwrap_or_else(|e| e.into_inner());
+        g.rev = g.rev.wrapping_add(1);
+        g
     }
 
     fn release_ip(&self, network: &str, ip: [u8; 4]) {
@@ -6734,13 +6781,22 @@ impl Engine {
         self.read().containers.values().filter_map(&mut f).collect()
     }
 
-    /// Runs `f` over every container alongside the current networks slice,
-    /// taking shared read locks (container state before networks).
-    pub fn with_containers_and_networks<T>(&self, f: impl FnOnce(&[&Container], &[super::network::Network]) -> T) -> T {
+    /// The state and network revisions (see `State::rev`).
+    pub fn state_and_net_rev(&self) -> (u64, u64) {
+        let s = self.read();
+        let net = self.read_net();
+        (s.rev, net.rev)
+    }
+
+    /// Runs `f` over every container, their health and the current networks,
+    /// with the revisions read under the same shared locks (container state
+    /// before networks), so what `f` builds is exactly what those revisions
+    /// name.
+    pub fn with_containers_and_networks_rev<T>(&self, f: impl FnOnce(u64, u64, &[&Container], HealthView<'_>, &[super::network::Network]) -> T) -> T {
         let s = self.read();
         let net = self.read_net();
         let containers: Vec<&Container> = s.containers.values().collect();
-        f(&containers, net.all())
+        f(s.rev, net.rev, &containers, HealthView(&s.health), net.all())
     }
 
     pub fn status_counts(&self) -> (usize, usize) {
@@ -8158,10 +8214,6 @@ impl Engine {
     }
 
     /// Health status by container id, for `docker ps`.
-    pub fn health_statuses(&self) -> HashMap<String, super::health::Health> {
-        self.read().health.iter().map(|(id, h)| (id.clone(), h.health.clone())).collect()
-    }
-
     /// Docker's `initHealthMonitor` at every start: status back to
     /// starting, failing streak 0, the log kept, and a monitor probing.
     fn health_start(&self, id: &str) {
@@ -9037,6 +9089,11 @@ pub fn boot_without_vm(root: &std::path::Path) -> Arc<Engine> {
 impl Engine {
     pub(super) fn set_status(&self, id: &str, status: Status) {
         self.lock().containers.get_mut(id).unwrap().status = status;
+    }
+
+    /// A health status written the way the monitor writes one: under the lock.
+    pub(super) fn set_health_status(&self, id: &str, status: &str) {
+        self.lock().health.entry(id.to_owned()).or_default().health.status = status.to_owned();
     }
 }
 

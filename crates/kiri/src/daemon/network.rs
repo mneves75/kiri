@@ -324,6 +324,8 @@ pub struct Networks {
     /// a subnet get theirs: made from the engine's directory, so it stays
     /// the same across restarts and differs between engines.
     ula: [u8; 6],
+    /// Monotonic revision bumped on every write-lock acquisition in `Engine::lock_networks`.
+    pub(super) rev: u64,
 }
 
 /// The /48 for an engine at `root`: RFC 4193's fd00::/8 and a 40-bit global
@@ -815,7 +817,7 @@ impl Networks {
         }
         let mut list = vec![bridge, builtin("host", "host", "", [0; 4], [0; 4]), builtin("none", "null", "", [0; 4], [0; 4])];
         list.extend(saved);
-        let networks = Networks { list, path, ula };
+        let networks = Networks { list, path, ula, rev: 0 };
         if moved {
             networks.save();
         }

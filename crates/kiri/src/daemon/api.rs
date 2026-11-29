@@ -111,9 +111,9 @@ pub(super) fn reply(w: &mut UnixStream, result: Result<Value, Error>, ok: u16) -
     Ok(Next::KeepAlive)
 }
 
-fn reply_json_bytes(w: &mut UnixStream, result: Result<Vec<u8>, Error>, ok: u16) -> io::Result<Next> {
+fn reply_json_bytes<B: AsRef<[u8]>>(w: &mut UnixStream, result: Result<B, Error>, ok: u16) -> io::Result<Next> {
     match result {
-        Ok(bytes) => http::respond(w, ok, "application/json", &bytes)?,
+        Ok(bytes) => http::respond(w, ok, "application/json", bytes.as_ref())?,
         Err(e) => error(w, e)?,
     }
     Ok(Next::KeepAlive)
@@ -319,7 +319,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         ("GET", "/kiri/win-ports") => return reply(w, Ok(win_ports(engine)), 200),
         ("POST", "/kiri/win-ports") => return reply(w, sync_win_ports(req, engine), 200),
         ("GET", "/images/json") => return reply_json_bytes(w, images_json_bytes(req, engine), 200),
-        ("POST", "/images/create") if req.query("fromSrc").is_some_and(|s| !s.is_empty()) => return image_import(req, engine, w, r),
+        ("POST", "/images/create") if req.query("fromSrc").is_some_and(|s| !s.is_empty()) => return image_import(req, engine, caller, w, r),
         ("POST", "/images/create") => return pull(req, engine, w),
         ("POST", "/images/load") => return image_load(req, engine, w, r),
         ("GET", "/images/get") => {
@@ -833,9 +833,21 @@ fn images(req: &Request, engine: &Engine) -> Result<Value, Error> {
     serde_json::from_slice(&bytes).map_err(|e| Error::Io(io::Error::other(e)))
 }
 
-fn images_json_bytes(req: &Request, engine: &Engine) -> Result<Vec<u8>, Error> {
-    let f = filters(req, &["reference", "dangling", "label", "label!", "before", "since", "until"])?;
+fn images_json_bytes(req: &Request, engine: &Engine) -> Result<Arc<[u8]>, Error> {
+    let unfiltered = req.query("filters").is_none_or(str::is_empty);
+    let legacy_none = req.api_version.is_some_and(|v| v < (1, 43));
+    let legacy_virtual_size = req.api_version.is_some_and(|v| v < (1, 44));
     let list = engine.store.images_arc()?;
+    // The store hands out the same snapshot until images.json changes, and
+    // the cache holds it, so pointer equality means the same list.
+    if unfiltered
+        && let Some(c) = engine.images_json_cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && Arc::ptr_eq(&c.list, &list)
+        && (c.legacy_none, c.legacy_virtual_size) == (legacy_none, legacy_virtual_size)
+    {
+        return Ok(Arc::clone(&c.body));
+    }
+    let f = filters(req, &["reference", "dangling", "label", "label!", "before", "since", "until"])?;
     // Newest first, as Docker lists them (#364). Parse each timestamp once and sort indices.
     let mut order: Vec<(i64, usize)> = list.iter().enumerate().map(|(idx, i)| (time::parse_unix(&i.created), idx)).collect();
     order.sort_by_key(|&(t, _)| std::cmp::Reverse(t));
@@ -864,62 +876,68 @@ fn images_json_bytes(req: &Request, engine: &Engine) -> Result<Vec<u8>, Error> {
         let t = time::docker_timestamp(v, now).ok_or_else(|| Error::BadRequest(format!("failed to parse value as time or duration: {v:?}")))?;
         before = Some(before.map_or(t, |b| b.min(t)));
     }
-    let labels = engine.image_labels(&list);
+    let (labels, labels_complete) = engine.image_labels_shared(&list);
     let need_ts = before.is_some() || since.is_some();
-    let legacy_none = req.api_version.is_some_and(|v| v < (1, 43));
     let tagged_configs: Option<std::collections::HashSet<&str>> = list
         .iter()
         .any(|i| i.name.starts_with("sha256:"))
         .then(|| list.iter().filter(|o| !o.name.starts_with("sha256:")).map(|o| o.config_digest.as_str()).collect());
-    let rows: Vec<ImageSummary<'_>> = order
-        .into_iter()
-        .filter_map(|(created_unix, idx)| {
-            let i = &list[idx];
-            let labels = &labels[idx];
-            // Kiri keeps an untagged image under its ID.
-            let is_sha = i.name.starts_with("sha256:");
-            let untagged = is_sha && !tagged_configs.as_ref().is_some_and(|s| s.contains(i.config_digest.as_str()));
-            if is_sha && !untagged {
-                return None;
+    let mut rows: Vec<ImageSummary<'_>> = Vec::with_capacity(order.len());
+    for (created_unix, idx) in order {
+        let i = &list[idx];
+        let labels = labels[idx].as_ref();
+        // Kiri keeps an untagged image under its ID.
+        let is_sha = i.name.starts_with("sha256:");
+        let untagged = is_sha && !tagged_configs.as_ref().is_some_and(|s| s.contains(i.config_digest.as_str()));
+        if is_sha && !untagged {
+            continue;
+        }
+        if dangling.is_some_and(|d| d != untagged) {
+            continue;
+        }
+        if (untagged && f.values("reference").is_some()) || (!untagged && !f.any("reference", |p| reference_matches(p, &i.name))) {
+            continue;
+        }
+        if !f.labels(labels) {
+            continue;
+        }
+        if need_ts {
+            let t = created(i);
+            if before.is_some_and(|b| !t.is_some_and(|t| t < b)) || since.is_some_and(|s| !t.is_some_and(|t| t > s)) {
+                continue;
             }
-            if dangling.is_some_and(|d| d != untagged) {
-                return None;
-            }
-            if (untagged && f.values("reference").is_some()) || (!untagged && !f.any("reference", |p| reference_matches(p, &i.name))) {
-                return None;
-            }
-            if !f.labels(labels) {
-                return None;
-            }
-            if need_ts {
-                let t = created(i);
-                if before.is_some_and(|b| !t.is_some_and(|t| t < b)) || since.is_some_and(|s| !t.is_some_and(|t| t > s)) {
-                    return None;
-                }
-            }
-            // Untagged: no names; before API 1.43 Docker wrote `<none>` ones.
-            let (tags, digests) = match (untagged, legacy_none) {
-                (false, _) => (OptSeq(Some(i.name.as_str())), OptSeq(i.repo_digest().map(std::borrow::Cow::Owned))),
-                (true, false) => (OptSeq(None), OptSeq(None)),
-                (true, true) => (OptSeq(Some("<none>:<none>")), OptSeq(Some(std::borrow::Cow::Borrowed("<none>@<none>")))),
-            };
-            let legacy_virtual_size = req.api_version.is_some_and(|v| v < (1, 44));
-            Some(ImageSummary {
-                Id: &i.config_digest,
-                ParentId: "",
-                RepoTags: tags,
-                RepoDigests: digests,
-                Created: created_unix,
-                Size: i.size,
-                SharedSize: None,
-                VirtualSize: legacy_virtual_size.then_some(i.size),
-                Labels: labels,
-                Containers: None,
-                Pulled: i.pulled_at,
-            })
-        })
-        .collect();
-    serde_json::to_vec(&rows).map_err(|e| Error::Io(io::Error::other(e)))
+        }
+        // Untagged: no names; before API 1.43 Docker wrote `<none>` ones.
+        let (tags, digests) = match (untagged, legacy_none) {
+            (false, _) => (OptSeq(Some(i.name.as_str())), OptSeq(i.repo_digest().map(std::borrow::Cow::Owned))),
+            (true, false) => (OptSeq(None), OptSeq(None)),
+            (true, true) => (OptSeq(Some("<none>:<none>")), OptSeq(Some(std::borrow::Cow::Borrowed("<none>@<none>")))),
+        };
+        rows.push(ImageSummary {
+            Id: &i.config_digest,
+            ParentId: "",
+            RepoTags: tags,
+            RepoDigests: digests,
+            Created: created_unix,
+            Size: i.size,
+            SharedSize: None,
+            VirtualSize: legacy_virtual_size.then_some(i.size),
+            Labels: labels,
+            Containers: None,
+            Pulled: i.pulled_at,
+        });
+    }
+    let body: Arc<[u8]> = serde_json::to_vec(&rows).map_err(|e| Error::Io(io::Error::other(e)))?.into();
+    // A config that could not be read shows `{}`; that must not stick.
+    if unfiltered && labels_complete {
+        *engine.images_json_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(super::engine::ImagesJsonCache {
+            list: Arc::clone(&list),
+            legacy_none,
+            legacy_virtual_size,
+            body: Arc::clone(&body),
+        });
+    }
+    Ok(body)
 }
 
 /// The image list's `dangling` filter as Docker's `GetBoolOrDefault` reads
@@ -1090,9 +1108,13 @@ fn image_load(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut BufRea
 
 /// `docker import`: a root filesystem tarball, the body (`fromSrc=-`) or a
 /// URL, plain, gzip or zstd, becomes a one-layer image as Docker makes it.
-fn image_import(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
+fn image_import(req: &Request, engine: &Engine, caller: &Caller, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
     let mut body = http::Body::new(req, r);
-    match import(req, engine, &mut body) {
+    // With the Mac's loopback kept from containers (#995), so is a download
+    // the engine would make for one: it starts on the Mac, where 127.0.0.1
+    // is the Mac's own services, whatever the URL or its redirects say.
+    let download = matches!(caller, Caller::Host) || super::ports::host_loopback();
+    match import(req, engine, download, &mut body) {
         Ok(id) => {
             http::begin_stream_with(w, 200, "application/json", http::CLOSE)?;
             http::chunk(w, format!("{}\n", json!({"status": id})).as_bytes())?;
@@ -1110,7 +1132,7 @@ fn image_import(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut BufR
     Ok(Next::Close)
 }
 
-fn import(req: &Request, engine: &Engine, stdin: &mut dyn io::Read) -> Result<String, Error> {
+fn import(req: &Request, engine: &Engine, download: bool, stdin: &mut dyn io::Read) -> Result<String, Error> {
     use std::io::Read;
     let name = import_name(req.query("repo").unwrap_or_default(), req.query("tag").unwrap_or_default())?;
     let platform = match req.query("platform").filter(|p| !p.is_empty()) {
@@ -1118,6 +1140,9 @@ fn import(req: &Request, engine: &Engine, stdin: &mut dyn io::Read) -> Result<St
         None => Platform::host_linux(),
     };
     let src = req.query("fromSrc").unwrap_or_default();
+    if src != "-" && !download {
+        return Err(Error::Forbidden("importing from a URL is turned off for containers while KIRI_HOST_LOOPBACK is off; send the archive on stdin (fromSrc=-)".into()));
+    }
     let now = time::rfc3339(std::time::SystemTime::now());
     let comment = req.query("message").filter(|m| !m.is_empty()).map_or_else(|| format!("Imported from {src}"), str::to_owned);
     let mut cfg = json!({
@@ -4294,6 +4319,65 @@ struct IpamConfigSummary<'a> {
     IPv6Address: &'a str,
 }
 
+struct JoinedArgv<'a>(&'a [String], &'a [String]);
+
+impl serde::Serialize for JoinedArgv<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct Disp<'a>(&'a [String], &'a [String]);
+        impl std::fmt::Display for Disp<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let mut first = true;
+                for arg in self.0.iter().chain(self.1) {
+                    if !first {
+                        f.write_str(" ")?;
+                    }
+                    first = false;
+                    f.write_str(arg)?;
+                }
+                Ok(())
+            }
+        }
+        serializer.collect_str(&Disp(self.0, self.1))
+    }
+}
+
+struct IpV4Fmt([u8; 4]);
+
+impl serde::Serialize for IpV4Fmt {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&std::net::Ipv4Addr::from(self.0))
+    }
+}
+
+struct IpV6Fmt([u8; 16]);
+
+impl serde::Serialize for IpV6Fmt {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&std::net::Ipv6Addr::from(self.0))
+    }
+}
+
+struct PortsBorrowed<'a>(&'a Container);
+
+impl serde::Serialize for PortsBorrowed<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let Some(fw) = &self.0.forwards else {
+            return serializer.serialize_seq(Some(0))?.end();
+        };
+        let mut seq = serializer.serialize_seq(Some(fw.bound.len()))?;
+        for (b, ip, port) in &fw.bound {
+            seq.serialize_element(&PortSummary {
+                IP: ip.as_str(),
+                PrivatePort: b.container_port,
+                PublicPort: *port,
+                Type: b.proto.as_str(),
+            })?;
+        }
+        seq.end()
+    }
+}
+
 #[derive(serde::Serialize)]
 #[allow(non_snake_case)]
 struct EndpointSummary<'a> {
@@ -4311,16 +4395,16 @@ struct EndpointSummary<'a> {
     NetworkID: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
     EndpointID: &'a str,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    Gateway: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    IPAddress: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    Gateway: Option<IpV4Fmt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    IPAddress: Option<IpV4Fmt>,
     #[serde(skip_serializing_if = "is_zero_u8")]
     IPPrefixLen: u8,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    IPv6Gateway: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    GlobalIPv6Address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    IPv6Gateway: Option<IpV6Fmt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    GlobalIPv6Address: Option<IpV6Fmt>,
     #[serde(skip_serializing_if = "is_zero_u8")]
     GlobalIPv6PrefixLen: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4331,45 +4415,6 @@ struct EndpointSummary<'a> {
 #[allow(non_snake_case)]
 struct HostConfigSummary<'a> {
     NetworkMode: &'a str,
-}
-
-#[derive(serde::Serialize)]
-#[allow(non_snake_case)]
-struct NetworkSettingsSummary<'a> {
-    Networks: std::collections::BTreeMap<&'a str, EndpointSummary<'a>>,
-}
-
-#[derive(serde::Serialize)]
-#[allow(non_snake_case)]
-struct ContainerSummary<'a> {
-    Id: &'a str,
-    Names: [SlashName<'a>; 1],
-    Image: &'a str,
-    ImageID: &'a str,
-    Command: String,
-    Created: i64,
-    State: &'static str,
-    Status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    KiriStartedAt: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    KiriFinishedAt: Option<i64>,
-    #[serde(skip_serializing_if = "is_zero_i32")]
-    KiriExitCode: i32,
-    #[serde(skip_serializing_if = "is_false")]
-    KiriOOMKilled: bool,
-    #[serde(skip_serializing_if = "is_false")]
-    KiriVmStopped: bool,
-    #[serde(skip_serializing_if = "is_false")]
-    KiriStoppedByUser: bool,
-    Ports: Vec<PortSummary<'a>>,
-    Labels: &'a Value,
-    HostConfig: HostConfigSummary<'a>,
-    NetworkSettings: NetworkSettingsSummary<'a>,
-    #[serde(skip_serializing_if = "is_empty_values")]
-    Mounts: &'a [Value],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    KiriWslDistro: Option<String>,
 }
 
 fn endpoints_typed<'a>(c: &'a Container, networks: &'a [super::network::Network]) -> std::collections::BTreeMap<&'a str, EndpointSummary<'a>> {
@@ -4383,8 +4428,8 @@ fn endpoints_typed<'a>(c: &'a Container, networks: &'a [super::network::Network]
         let ip = ip.filter(|_| running && !net.is_some_and(|n| n.no_ipv4));
         let ip6 = ip6.filter(|_| running);
         let gateway = match (ip, net) {
-            (Some(_), Some(n)) if n.gateway != [0; 4] => super::network::ip_str(n.gateway),
-            _ => String::new(),
+            (Some(_), Some(n)) if n.gateway != [0; 4] => Some(IpV4Fmt(n.gateway)),
+            _ => None,
         };
         let v6 = net.and_then(|n| n.v6.as_ref()).filter(|_| ip6.is_some());
         let ipam = (!want4.is_empty() || !want6.is_empty()).then_some(IpamConfigSummary {
@@ -4402,10 +4447,10 @@ fn endpoints_typed<'a>(c: &'a Container, networks: &'a [super::network::Network]
                 NetworkID: net.map_or("", |n| n.id.as_str()),
                 EndpointID: if running { c.id.as_str() } else { "" },
                 Gateway: gateway,
-                IPAddress: ip.map(super::network::ip_str).unwrap_or_default(),
+                IPAddress: ip.map(IpV4Fmt),
                 IPPrefixLen: if ip.is_some() { net.map_or(16, |n| n.prefix) } else { 0 },
-                IPv6Gateway: v6.map(|v| super::network::ip6_str(v.gateway)).unwrap_or_default(),
-                GlobalIPv6Address: ip6.map(super::network::ip6_str).unwrap_or_default(),
+                IPv6Gateway: v6.map(|v| IpV6Fmt(v.gateway)),
+                GlobalIPv6Address: ip6.map(IpV6Fmt),
                 GlobalIPv6PrefixLen: v6.map_or(0, |v| v.prefix),
                 DNSNames: None,
             },
@@ -4419,17 +4464,43 @@ fn endpoints_typed<'a>(c: &'a Container, networks: &'a [super::network::Network]
     out
 }
 
-fn ports_list_typed(c: &Container) -> Vec<PortSummary<'_>> {
-    let Some(fw) = &c.forwards else { return Vec::new() };
-    fw.bound
-        .iter()
-        .map(|(b, ip, port)| PortSummary {
-            IP: ip.as_str(),
-            PrivatePort: b.container_port,
-            PublicPort: *port,
-            Type: b.proto.as_str(),
-        })
-        .collect()
+#[derive(serde::Serialize)]
+#[allow(non_snake_case)]
+struct NetworkSettingsSummary<'a> {
+    Networks: std::collections::BTreeMap<&'a str, EndpointSummary<'a>>,
+}
+
+#[derive(serde::Serialize)]
+#[allow(non_snake_case)]
+struct ContainerSummary<'a> {
+    Id: &'a str,
+    Names: [SlashName<'a>; 1],
+    Image: &'a str,
+    ImageID: &'a str,
+    Command: JoinedArgv<'a>,
+    Created: i64,
+    State: &'static str,
+    Status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    KiriStartedAt: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    KiriFinishedAt: Option<i64>,
+    #[serde(skip_serializing_if = "is_zero_i32")]
+    KiriExitCode: i32,
+    #[serde(skip_serializing_if = "is_false")]
+    KiriOOMKilled: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    KiriVmStopped: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    KiriStoppedByUser: bool,
+    Ports: PortsBorrowed<'a>,
+    Labels: &'a Value,
+    HostConfig: HostConfigSummary<'a>,
+    NetworkSettings: NetworkSettingsSummary<'a>,
+    #[serde(skip_serializing_if = "is_empty_values")]
+    Mounts: &'a [Value],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    KiriWslDistro: Option<String>,
 }
 
 #[cfg(test)]
@@ -4438,11 +4509,8 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
     serde_json::from_slice(&bytes).map_err(|e| Error::Io(io::Error::other(e)))
 }
 
-fn list_json_bytes(req: &Request, engine: &Engine) -> Result<Vec<u8>, Error> {
-    let f = filters(req, &["id", "name", "label", "label!", "status", "ancestor", "network", "exited", "volume", "health"])?;
-    if let Some(bad) = f.values("health").and_then(|v| v.iter().find(|v| !super::health::valid_filter(v))) {
-        return Err(Error::BadRequest(format!("Unrecognised filter value for health: {bad}")));
-    }
+fn list_json_bytes(req: &Request, engine: &Engine) -> Result<Arc<[u8]>, Error> {
+    let unfiltered = req.query("filters").is_none_or(str::is_empty);
     let limit = match req.query("limit").filter(|v| !v.is_empty()) {
         Some(v) => {
             let n = v
@@ -4452,7 +4520,20 @@ fn list_json_bytes(req: &Request, engine: &Engine) -> Result<Vec<u8>, Error> {
         }
         None => None,
     };
-    let health = engine.health_statuses();
+    let now_sec = time::unix(std::time::SystemTime::now());
+    if unfiltered {
+        let all = req.flag("all") || limit.is_some();
+        let (s_rev, n_rev) = engine.state_and_net_rev();
+        if let Some((k, body)) = engine.containers_json_cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && *k == (s_rev, n_rev, all, limit, now_sec)
+        {
+            return Ok(Arc::clone(body));
+        }
+    }
+    let f = filters(req, &["id", "name", "label", "label!", "status", "ancestor", "network", "exited", "volume", "health"])?;
+    if let Some(bad) = f.values("health").and_then(|v| v.iter().find(|v| !super::health::valid_filter(v))) {
+        return Err(Error::BadRequest(format!("Unrecognised filter value for health: {bad}")));
+    }
     // Docker matches the image each `ancestor` value names, by ID (#442).
     let ancestors = f.values("ancestor").map(|v| engine.ancestor_ids(v)).transpose()?;
     // A status filter or a limit lists stopped containers without --all, as Docker does.
@@ -4462,7 +4543,7 @@ fn list_json_bytes(req: &Request, engine: &Engine) -> Result<Vec<u8>, Error> {
         || f.values("exited").is_some();
     let empty_obj = Value::Object(serde_json::Map::new());
     let has_net_filter = f.values("network").is_some();
-    engine.with_containers_and_networks(|containers, networks| {
+    engine.with_containers_and_networks_rev(|s_rev, n_rev, containers, health, networks| {
         let mut matched: Vec<&Container> = containers
             .iter()
             .copied()
@@ -4504,7 +4585,7 @@ fn list_json_bytes(req: &Request, engine: &Engine) -> Result<Vec<u8>, Error> {
                     Names: [SlashName(&c.name)],
                     Image: &c.spec.image,
                     ImageID: &c.spec.image_id,
-                    Command: c.argv().join(" "),
+                    Command: JoinedArgv(&c.spec.entrypoint, &c.spec.cmd),
                     Created: time::unix(c.created),
                     State: state_word(c),
                     Status: ps_status(c, health.get(&c.id)),
@@ -4514,7 +4595,7 @@ fn list_json_bytes(req: &Request, engine: &Engine) -> Result<Vec<u8>, Error> {
                     KiriOOMKilled: c.oom_killed,
                     KiriVmStopped: c.vm_stopped,
                     KiriStoppedByUser: c.stopped_by_user,
-                    Ports: ports_list_typed(c),
+                    Ports: PortsBorrowed(c),
                     Labels: labels_ref,
                     HostConfig: HostConfigSummary { NetworkMode: &c.spec.network_mode },
                     NetworkSettings: NetworkSettingsSummary { Networks: endpoints_typed(c, networks) },
@@ -4523,7 +4604,11 @@ fn list_json_bytes(req: &Request, engine: &Engine) -> Result<Vec<u8>, Error> {
                 }
             })
             .collect();
-        serde_json::to_vec(&rows).map_err(|e| Error::Io(io::Error::other(e)))
+        let body: Arc<[u8]> = serde_json::to_vec(&rows).map_err(|e| Error::Io(io::Error::other(e)))?.into();
+        if unfiltered {
+            *engine.containers_json_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(((s_rev, n_rev, all, limit, now_sec), Arc::clone(&body)));
+        }
+        Ok(body)
     })
 }
 
@@ -8857,6 +8942,119 @@ mod network_option_tests {
             })
         );
 
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cached unfiltered `docker ps` body must change with every write to
+    /// the containers or networks, even within the same second.
+    #[test]
+    fn container_list_cache_follows_every_change() {
+        let root = std::env::temp_dir().join(format!("kiri-ps-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+        let image = kiri_image::Image { mirror: None,
+            name: "local:1".into(), digest: "sha256:0123".into(), index_digest: None, config_digest: "sha256:0123".into(),
+            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
+        };
+        let spec: super::super::engine::Spec = serde_json::from_value(json!({
+            "image": image.name, "image_id": image.config_digest, "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "bridge", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        })).unwrap();
+        let req = Request::internal("GET", "/containers/json", &[("all", "1")], Vec::new());
+        let ids = || -> Vec<String> { list(&req, &engine).unwrap().as_array().unwrap().iter().map(|r| r["Id"].as_str().unwrap().to_owned()).collect() };
+        assert!(ids().is_empty());
+        let a = engine.create(Some("a".into()), spec.clone(), &image).unwrap();
+        assert_eq!(ids(), [a.clone()]);
+        let b = engine.create(Some("b".into()), spec, &image).unwrap();
+        assert_eq!(ids().len(), 2);
+        // A network change alone (no container write) shows too.
+        engine.lock_net().create("cache-net", Default::default()).unwrap();
+        engine.connect("cache-net", &b, Vec::new(), String::new(), String::new(), String::new()).unwrap();
+        let rows = list(&req, &engine).unwrap();
+        let row_b = rows.as_array().unwrap().iter().find(|r| r["Id"] == b).unwrap();
+        assert!(row_b["NetworkSettings"]["Networks"].get("cache-net").is_some());
+        // Without all=1 the stopped containers are left out: a separate key.
+        let running = Request::internal("GET", "/containers/json", &[], Vec::new());
+        assert!(list(&running, &engine).unwrap().as_array().unwrap().is_empty());
+        // A health change alone shows in the running container's Status,
+        // within the same second: health is part of what the revision names.
+        engine.set_status(&b, Status::Running);
+        let status = || list(&running, &engine).unwrap()[0]["Status"].as_str().unwrap().to_owned();
+        engine.set_health_status(&b, "starting");
+        assert!(status().ends_with("(health: starting)"), "{}", status());
+        engine.set_health_status(&b, "healthy");
+        assert!(status().ends_with("(healthy)"), "{}", status());
+        engine.set_status(&b, Status::Exited);
+        engine.remove(&a, true, false).unwrap();
+        assert_eq!(ids(), [b]);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A caller that may not download makes the engine fetch nothing: the
+    /// URL is refused before any connection, while one that may does connect.
+    #[test]
+    fn import_from_a_url_connects_only_for_a_caller_that_may_download() {
+        let root = std::env::temp_dir().join(format!("kiri-import-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/rootfs.tar", listener.local_addr().unwrap());
+        let req = Request::internal("POST", "/images/create", &[("fromSrc", url.as_str()), ("repo", "fetched"), ("tag", "1")], Vec::new());
+        let connected = || listener.accept().is_ok();
+        let err = import(&req, &engine, false, &mut io::empty()).unwrap_err();
+        assert!(matches!(err, Error::Forbidden(_)), "{err:?}");
+        assert!(!connected(), "refused, yet it connected");
+        // The positive control: allowed, it dials the URL (and fails on the
+        // closed connection, which is no concern here).
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(false).unwrap();
+            drop(listener.accept().unwrap());
+        });
+        assert!(import(&req, &engine, true, &mut io::empty()).is_err());
+        server.join().unwrap();
+        assert!(engine.store.find("fetched:1").unwrap().is_none());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The cached unfiltered `docker images` body must follow the store and
+    /// keep each API version's rows apart.
+    #[test]
+    fn image_list_cache_follows_the_store() {
+        let dir = std::env::temp_dir().join(format!("kiri-images-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::boot(kiri_image::Store::open(&dir).unwrap()).unwrap();
+        let store = &engine.store;
+        let put = |name: &str| {
+            let cfg = json!({"created": "2026-11-16T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Labels": {"n": name}}});
+            let bytes = serde_json::to_vec(&cfg).unwrap();
+            let mut w = store.ingest().unwrap();
+            io::Write::write_all(&mut w, &bytes).unwrap();
+            let (digest, _) = w.finish().unwrap();
+            store.put_image(kiri_image::archive::from_config(name.to_owned(), &digest, &cfg, Vec::new())).unwrap();
+        };
+        put("cache/one:latest");
+        let req = Request::internal("GET", "/images/json", &[], Vec::new());
+        let tags = || -> Vec<String> {
+            super::images(&req, &engine).unwrap().as_array().unwrap().iter().map(|r| r["RepoTags"][0].as_str().unwrap().to_owned()).collect()
+        };
+        assert_eq!(tags(), ["cache/one:latest"]);
+        put("cache/two:latest");
+        let mut now = tags();
+        now.sort();
+        assert_eq!(now, ["cache/one:latest", "cache/two:latest"]);
+        let mut old = Request::internal("GET", "/images/json", &[], Vec::new());
+        old.api_version = Some((1, 43));
+        assert!(super::images(&old, &engine).unwrap()[0].get("VirtualSize").is_some());
+        assert!(super::images(&req, &engine).unwrap()[0].get("VirtualSize").is_none());
+        store.remove_image("cache/one:latest").unwrap();
+        assert_eq!(tags(), ["cache/two:latest"]);
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }

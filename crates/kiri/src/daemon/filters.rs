@@ -105,16 +105,41 @@ impl Filters {
 #[derive(Debug)]
 struct Pattern {
     text: String,
-    re: Option<Regex>,
+    matcher: PatternMatcher,
+}
+
+#[derive(Debug)]
+enum PatternMatcher {
+    /// No regex metacharacters: an unanchored match is a substring test.
+    Literal,
+    Regex(Regex),
+    /// Not a valid regex: exact match only, as in Docker.
+    ExactOnly,
+}
+
+fn is_plain_literal(s: &str) -> bool {
+    !s.bytes().any(|b| matches!(b, b'\\' | b'.' | b'+' | b'*' | b'?' | b'(' | b')' | b'|' | b'[' | b']' | b'{' | b'}' | b'^' | b'$'))
 }
 
 impl Pattern {
     fn new(text: &str) -> Pattern {
-        Pattern { text: text.to_owned(), re: Regex::new(text).ok() }
+        let matcher = if is_plain_literal(text) {
+            PatternMatcher::Literal
+        } else {
+            match Regex::new(text) {
+                Ok(re) => PatternMatcher::Regex(re),
+                Err(_) => PatternMatcher::ExactOnly,
+            }
+        };
+        Pattern { text: text.to_owned(), matcher }
     }
 
     fn matches(&self, name: &str) -> bool {
-        self.text == name || self.re.as_ref().is_some_and(|re| re.is_match(name))
+        match &self.matcher {
+            PatternMatcher::Literal => name.contains(self.text.as_str()),
+            PatternMatcher::Regex(re) => self.text == name || re.is_match(name),
+            PatternMatcher::ExactOnly => self.text == name,
+        }
     }
 }
 
@@ -208,5 +233,31 @@ mod tests {
         let f = Filters::parse(Some(r#"{"bogus":["x"]}"#)).unwrap();
         assert!(f.only(&["label"]).is_err());
         assert!(Filters::parse(Some("[1]")).is_err());
+    }
+
+    /// The literal fast path must agree with the regex path it replaces
+    /// (`text == name || Regex::new(text).is_match(name)`) on every input.
+    #[test]
+    fn literal_fast_path_matches_the_regex_path() {
+        const ALPHABET: &[u8] = b"ab-_/:=@ #%&~\"'.*+?()[]{}|^$\\";
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut word = |max: u64| -> String {
+            let n = next() % (max + 1);
+            (0..n).map(|_| ALPHABET[(next() % ALPHABET.len() as u64) as usize] as char).collect()
+        };
+        let mut literals = 0;
+        for _ in 0..20_000 {
+            let (pattern, name) = (word(4), word(8));
+            let reference = pattern == name || Regex::new(&pattern).is_ok_and(|re| re.is_match(&name));
+            assert_eq!(Pattern::new(&pattern).matches(&name), reference, "pattern {pattern:?} name {name:?}");
+            literals += usize::from(is_plain_literal(&pattern));
+        }
+        assert!(literals > 1_000, "the generator must exercise the literal path");
     }
 }
