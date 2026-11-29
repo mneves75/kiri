@@ -1189,6 +1189,9 @@ fn commit_load_manifest(engine: &Engine, slot: &LoadSlot, raw: &[u8]) -> io::Res
         used.push(digest.clone());
         layers.push(Layer { digest, size, media_type });
     }
+    // The config is what `docker run` trusts: its diff_ids must name these
+    // layers, as on every other way an image comes in.
+    engine.store.check_diff_ids(&config_json, &layers).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
     let mut pins = slot.pins.lock().unwrap_or_else(|e| e.into_inner());
     if slot.closed.load(Ordering::Acquire) {
@@ -1811,6 +1814,49 @@ mod tests {
         assert!(engine.store.find(&cfg_digest).unwrap().is_some(), "untagged image stored under config digest");
         drop(untagged);
 
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A build's image is checked as a pull, a load and a commit are: a
+    /// config whose diff_ids don't name its layers is refused, not recorded.
+    #[test]
+    fn load_session_refuses_config_that_does_not_bind_its_layers() {
+        let dir = std::env::temp_dir().join(format!("kiri-mirror-unbound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::boot(kiri_image::Store::open(&dir).unwrap()).unwrap();
+        let send = |req: &[u8]| -> String {
+            let mut w = Vec::new();
+            answer_stream(&mut BufReader::new(io::Cursor::new(req)), &mut w, &engine).unwrap();
+            String::from_utf8(w).unwrap()
+        };
+        let session = LoadSession::new(engine.clone(), vec!["unbound:1".into()]);
+        let prefix = format!("/v2/load/{}/image", session.nonce);
+        let upload = |bytes: &[u8]| {
+            let digest = kiri_image::store::sha256_digest(bytes);
+            let mut req = format!("POST {prefix}/blobs/uploads/?digest={} HTTP/1.1\r\nHost: d\r\nContent-Length: {}\r\n\r\n", digest.replace(':', "%3A"), bytes.len()).into_bytes();
+            req.extend_from_slice(bytes);
+            assert!(send(&req).starts_with("HTTP/1.1 201 Created"));
+            digest
+        };
+        let layer = upload(b"the layer that runs");
+        let named = kiri_image::store::sha256_digest(b"the layer the config names");
+        let cfg = serde_json::to_vec(&json!({"os": "linux", "architecture": "amd64", "config": {}, "rootfs": {"type": "layers", "diff_ids": [named]}})).unwrap();
+        let cfg_digest = upload(&cfg);
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST,
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_digest, "size": cfg.len()},
+            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": layer, "size": 19}],
+        }))
+        .unwrap();
+        let mut req = format!("PUT {prefix}/manifests/out HTTP/1.1\r\nHost: d\r\nContent-Length: {}\r\n\r\n", manifest.len()).into_bytes();
+        req.extend_from_slice(&manifest);
+        let answer = send(&req);
+        assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+        assert!(engine.store.find("unbound:1").unwrap().is_none());
+        assert_eq!(session.committed_digest(), None);
+        drop(session);
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
