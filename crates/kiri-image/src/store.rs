@@ -138,6 +138,9 @@ impl Image {
 
 /// Identifies one on-disk version of `images.json`: `(mtime, len, ino)`.
 type IndexStamp = (SystemTime, u64, u64);
+/// Identifies one on-disk version of the store root directory, including permissions & ctime
+/// so `chmod` (used by unlistable-dir tests) invalidates cached `kept_copies`.
+type DirStamp = (SystemTime, u64, u64, u32, i64);
 
 fn stamp_of(m: &fs::Metadata) -> IndexStamp {
     #[cfg(unix)]
@@ -147,10 +150,23 @@ fn stamp_of(m: &fs::Metadata) -> IndexStamp {
     (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len(), ino)
 }
 
+fn dir_stamp_of(m: &fs::Metadata) -> DirStamp {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len(), m.ino(), m.mode(), m.ctime())
+    }
+    #[cfg(not(unix))]
+    {
+        (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len(), 0, 0, 0)
+    }
+}
+
 #[derive(Debug)]
 pub struct Store {
     root: PathBuf,
     index_cache: Mutex<Option<(Option<IndexStamp>, Arc<Vec<Image>>)>>,
+    damage_cache: Mutex<Option<(DirStamp, Option<IndexStamp>, Option<IndexDamage>)>>,
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -328,6 +344,7 @@ impl Store {
         Ok(Store {
             root,
             index_cache: Mutex::new(None),
+            damage_cache: Mutex::new(None),
         })
     }
 
@@ -561,21 +578,41 @@ impl Store {
     /// someone else's to delete: the daemon keeps every unpacked layer and
     /// says so in `docker info`. Removing the copies ends it.
     pub fn index_damage(&self) -> io::Result<Option<IndexDamage>> {
-        // Read first: a damaged index is moved aside by this very read.
-        let images = self.images()?;
-        let copies = crate::jsonfile::kept_copies(&self.root.join("images.json"))?;
-        if copies.is_empty() {
-            return Ok(None);
+        let index_path = self.root.join("images.json");
+        let dir_stamp = fs::metadata(&self.root).ok().map(|m| dir_stamp_of(&m));
+        let idx_stamp = match fs::metadata(&index_path) {
+            Ok(m) => Some(stamp_of(&m)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => None,
+        };
+        if let Some(ds) = dir_stamp
+            && let Some((cached_ds, cached_is, cached_dmg)) = self.damage_cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && *cached_ds == ds
+            && *cached_is == idx_stamp
+        {
+            return Ok(cached_dmg.clone());
         }
-        let mut names = Vec::new();
-        for c in &copies {
-            for n in missing(&fs::read(c).unwrap_or_default(), &images) {
-                if !names.contains(&n) {
-                    names.push(n);
+        // Read first: a damaged index is moved aside by this very read.
+        let images = self.images_arc()?;
+        let copies = crate::jsonfile::kept_copies(&index_path)?;
+        let dmg = if copies.is_empty() {
+            None
+        } else {
+            let mut names = Vec::new();
+            for c in &copies {
+                for n in missing(&fs::read(c).unwrap_or_default(), &images) {
+                    if !names.contains(&n) {
+                        names.push(n);
+                    }
                 }
             }
+            Some(IndexDamage { copies, missing: names })
+        };
+        if let Ok(dm) = fs::metadata(&self.root) {
+            let final_is = fs::metadata(&index_path).ok().map(|m| stamp_of(&m));
+            *self.damage_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((dir_stamp_of(&dm), final_is, dmg.clone()));
         }
-        Ok(Some(IndexDamage { copies, missing: names }))
+        Ok(dmg)
     }
 
     pub fn find(&self, name: &str) -> io::Result<Option<Image>> {

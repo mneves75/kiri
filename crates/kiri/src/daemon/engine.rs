@@ -2133,11 +2133,10 @@ impl Engine {
     }
 
     /// What the agent found wrong with a Linux host, for `docker info`
-    /// (`VmLink::host_warnings`), a read-only storage filesystem, or a Mac VM
-    /// uplink fallback failure.
-    pub fn host_warnings(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.storage_readonly().into_iter().collect();
-        out.extend(self.awake().map(|vm| vm.host_warnings()).unwrap_or_default());
+    /// (`VmLink::host_warnings`) or a Mac VM uplink fallback failure
+    /// (caller prepends `storage_readonly` once to avoid duplicating the check).
+    pub fn host_warnings_without_ro(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.awake().map(|vm| vm.host_warnings()).unwrap_or_default();
         if let Some(w) = self.uplink.lock().unwrap_or_else(|e| e.into_inner())["warning"].as_str() {
             out.push(w.to_owned());
         }

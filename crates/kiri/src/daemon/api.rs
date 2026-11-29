@@ -647,6 +647,12 @@ fn info_json_bytes(engine: &Engine) -> Result<Vec<u8>, Error> {
     let (mem_total, _) = engine.guest_memory().unwrap_or((0, 0));
     let (mem_ceiling, mem_target) = engine.memory();
     let (mem_stall, oom_kills) = engine.memory_trouble();
+    let storage_readonly = engine.storage_readonly();
+    let mut warnings: Vec<String> = engine.records_damage().into_iter().chain(engine.image_damage()).collect();
+    if let Some(ro) = &storage_readonly {
+        warnings.push(ro.clone());
+    }
+    warnings.extend(engine.host_warnings_without_ro());
     let summary = InfoSummary {
         ID: "kiri",
         Name: "kiri",
@@ -689,9 +695,9 @@ fn info_json_bytes(engine: &Engine) -> Result<Vec<u8>, Error> {
         KiriMemoryStall: mem_stall,
         KiriOomKills: oom_kills,
         KiriCpuPercent: engine.cpu_percent(),
-        KiriStorageReadOnly: engine.storage_readonly(),
+        KiriStorageReadOnly: storage_readonly,
         KiriStorageZfs: engine.storage_zfs(),
-        Warnings: engine.records_damage().into_iter().chain(engine.image_damage()).chain(engine.host_warnings()).collect(),
+        Warnings: warnings,
     };
     serde_json::to_vec(&summary).map_err(|e| Error::Io(io::Error::other(e)))
 }

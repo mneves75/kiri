@@ -81,6 +81,7 @@ fn read_limited(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 struct Read {
     stamp: Option<Stamp>,
     config: Arc<RegistryConfig>,
+    info_json: Value,
     /// Every mirror the file lists, in order, those not used included (a
     /// plain-HTTP one whose host is not listed), so Settings and `kiri
     /// registry mirror remove` can take one out.
@@ -111,7 +112,8 @@ fn with_current<T>(f: impl FnOnce(&Read) -> T) -> T {
         for p in &problems {
             crate::diag::warn!("daemon.json", problem = p.as_str());
         }
-        *slot = Some(Read { stamp, config: Arc::new(config), listed, problems });
+        let info_json = info_of(&config);
+        *slot = Some(Read { stamp, config: Arc::new(config), info_json, listed, problems });
     }
     f(slot.as_ref().expect("just set"))
 }
@@ -275,7 +277,7 @@ pub fn report() -> Value {
 /// "Insecure Registries" and "Registry Mirrors": loopback is insecure as on
 /// Docker, and so is every host and network daemon.json lists.
 pub fn info() -> Value {
-    info_of(&current())
+    with_current(|r| r.info_json.clone())
 }
 
 fn info_of(c: &RegistryConfig) -> Value {
