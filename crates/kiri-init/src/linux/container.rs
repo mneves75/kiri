@@ -838,6 +838,8 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     drop(prepared.root_ready.take());
     drop(prepared.cgroup_ready.take());
     drop(prepared.exec_ready.take());
+    // The child holds its own copies of the bind sources it mounts.
+    prepared.mounts.iter_mut().for_each(|m| drop(m.pinned.take()));
     let child_netns = if flags & libc::CLONE_NEWNET as u64 != 0 {
         let f = fs::File::open(format!("/proc/{pid}/ns/net")).ok();
         netns = f.as_ref().map_or(0, netns_inode);
@@ -1967,6 +1969,9 @@ pub(super) struct Mount {
     tmpfs_flags: libc::c_ulong,
     /// Loopback ext4 volume mount acquired for this container (released on stop).
     loop_mount: Option<String>,
+    /// The bind source, held (O_PATH) from the moment it passed the check
+    /// to the mount: a path looked up again could be a symlink by then.
+    pinned: Option<OwnedFd>,
 }
 
 impl Mount {
@@ -2062,18 +2067,68 @@ fn check_vm_mount_source_for(raw: &str, in_vm: bool, vm_root: &Path) -> io::Resu
     if !in_vm {
         return Ok(());
     }
-    let deny = |why: &str| io::Error::new(io::ErrorKind::PermissionDenied, format!("mount source {raw}: {why}"));
-    let base = if vm_root == Path::new("/") {
-        PathBuf::from("/")
-    } else {
-        fs::canonicalize(vm_root).unwrap_or_else(|_| lexical_normalize(vm_root))
-    };
-    let disk_raw = if vm_root == Path::new("/") {
-        PathBuf::from(raw)
-    } else {
-        base.join(raw.trim_start_matches('/'))
-    };
+    let (base, disk_raw) = vm_paths(raw, vm_root);
     let resolved = resolve_deepest_mount_path(&disk_raw)?;
+    vm_source_policy(raw, &resolved, &base)
+}
+
+/// The VM's root and `raw` under it (`vm_root` is `/` but in tests).
+fn vm_paths(raw: &str, vm_root: &Path) -> (PathBuf, PathBuf) {
+    if vm_root == Path::new("/") {
+        return (PathBuf::from("/"), PathBuf::from(raw));
+    }
+    let base = fs::canonicalize(vm_root).unwrap_or_else(|_| lexical_normalize(vm_root));
+    let disk = base.join(raw.trim_start_matches('/'));
+    (base, disk)
+}
+
+/// Opens `path` again in this mount namespace, where a bind can take it (one
+/// opened in the agent's namespace, before the clone, can't be), and makes
+/// sure it is still the object `pin` held when the source was checked.
+fn reopen_pinned(path: &CStr, pin: &OwnedFd) -> io::Result<OwnedFd> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: valid NUL-terminated path; the descriptor is owned right away.
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fresh descriptor nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let id = |f: &OwnedFd| fs::metadata(format!("/proc/self/fd/{}", f.as_raw_fd())).map(|m| (m.dev(), m.ino()));
+    if id(&fd)? != id(pin)? {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("mount source {} changed after it was checked", path.to_string_lossy())));
+    }
+    Ok(fd)
+}
+
+/// Opens a bind source that passed `check_vm_mount_source` and checks again
+/// what the descriptor itself names. The mount takes only that object
+/// (`reopen_pinned`), so a path component swapped for a symlink after the
+/// check moves nothing.
+fn pin_mount_source(raw: &str) -> io::Result<OwnedFd> {
+    pin_mount_source_for(raw, !super::transport::is_host_process(), Path::new("/"))
+}
+
+fn pin_mount_source_for(raw: &str, in_vm: bool, vm_root: &Path) -> io::Result<OwnedFd> {
+    let (base, disk) = vm_paths(raw, vm_root);
+    let c = sys::cstr(&disk)?;
+    // SAFETY: valid NUL-terminated path; the descriptor is owned right away.
+    let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fresh descriptor nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    if in_vm {
+        let real = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+        vm_source_policy(raw, &real, &base)?;
+    }
+    Ok(fd)
+}
+
+/// The rules for a source that resolves to `resolved` (`base` is the VM's root).
+fn vm_source_policy(raw: &str, resolved: &Path, base: &Path) -> io::Result<()> {
+    let deny = |why: &str| io::Error::new(io::ErrorKind::PermissionDenied, format!("mount source {raw}: {why}"));
     let mnt = base.join("mnt");
     let mnt_mac = base.join("mnt/mac");
     if resolved == base || resolved == mnt || resolved == mnt_mac {
@@ -2085,7 +2140,7 @@ fn check_vm_mount_source_for(raw: &str, in_vm: bool, vm_root: &Path) -> io::Resu
     }
     if from_mac {
         let allowed = [mnt_mac.join("Users"), mnt_mac.join("Volumes"), mnt_mac.join("private")];
-        if !allowed.iter().any(|dir| resolved == *dir || resolved.starts_with(dir)) {
+        if !allowed.iter().any(|dir| resolved == dir || resolved.starts_with(dir)) {
             return Err(deny("mount source escapes shared Mac directories"));
         }
     }
@@ -2141,7 +2196,7 @@ pub(super) fn parse_mounts(list: StrList<'_>) -> io::Result<Vec<Mount>> {
                 let opts = if opts.is_empty() { "mode=1777".to_owned() } else { opts.join(",") };
                 let tmpfs_flags = tmpfs_flags(&flags);
                 let ro = tmpfs_flags & libc::MS_RDONLY != 0;
-                out.push(Mount { source: None, target, ro, dir: true, copy_up: false, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, loop_mount: None });
+                out.push(Mount { source: None, target, ro, dir: true, copy_up: false, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, loop_mount: None, pinned: None });
                 continue;
             }
             check_vm_mount_source(src)?;
@@ -2173,8 +2228,9 @@ pub(super) fn parse_mounts(list: StrList<'_>) -> io::Result<Vec<Mount>> {
             } else if super::volmount::ensure_k8s_ext4(src)? {
                 loop_mount = Some(src.to_owned());
             }
-            let meta = match fs::metadata(src) {
-                Ok(meta) => meta,
+            let pinned = pin_mount_source(src).and_then(|fd| Ok((fs::metadata(format!("/proc/self/fd/{}", fd.as_raw_fd()))?, fd)));
+            let (meta, pinned) = match pinned {
+                Ok(found) => found,
                 Err(e) => {
                     if let Some(path) = &loop_mount {
                         super::volmount::release_loop(path);
@@ -2200,11 +2256,14 @@ pub(super) fn parse_mounts(list: StrList<'_>) -> io::Result<Vec<Mount>> {
                 tmpfs_opts: None,
                 tmpfs_flags: 0,
                 loop_mount,
+                pinned: Some(pinned),
             });
         }
         Ok(())
     })();
     if let Err(e) = parsed {
+        // A held source would keep its loop mount busy.
+        out.iter_mut().for_each(|m| drop(m.pinned.take()));
         release_acquired(&out);
         return Err(e);
     }
@@ -2281,6 +2340,67 @@ mod mount_and_etc_security_tests {
         assert_eq!(check_vm_mount_source_for("rel/path", false, &vm).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         assert!(check_vm_mount_source_for("/mnt", false, &vm).is_ok());
 
+        let _ = fs::remove_dir_all(&vm);
+    }
+
+    #[test]
+    fn a_bind_mounts_what_passed_its_check_even_once_its_path_moves() {
+        let dir = std::env::temp_dir().join(format!("kiri-bind-held-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("root/app")).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("other")).unwrap();
+        fs::write(dir.join("src/which"), "checked").unwrap();
+        fs::write(dir.join("other/which"), "swapped").unwrap();
+        let raw = dir.join("src");
+        let bind = |raw: &Path| {
+            let held = pin_mount_source_for(raw.to_str().unwrap(), false, Path::new("/")).unwrap();
+            Mount { source: Some(sys::cstr(raw).unwrap()), target: c"app".into(), ro: false, dir: true, copy_up: false, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None, pinned: Some(held) }
+        };
+        // Held before the clone (its new mount namespace), mounted after it,
+        // as a container start does: in a thread's own mount namespace here.
+        let mount_in_own_ns = |m: Mount, root_dir: PathBuf| {
+            std::thread::spawn(move || {
+                sys::unshare(libc::CLONE_NEWNS).unwrap();
+                sys::remount(c"/", libc::MS_REC | libc::MS_PRIVATE).unwrap();
+                let root = inroot::open_root(&root_dir).unwrap();
+                apply_mount(root.as_fd(), None, &m, false).map(|()| fs::read_to_string(root_dir.join("app/which")).unwrap())
+            })
+            .join()
+            .unwrap()
+        };
+        assert_eq!(mount_in_own_ns(bind(&raw), dir.join("root")).unwrap(), "checked");
+        // The path moves between the check and the mount.
+        let m = bind(&raw);
+        fs::rename(&raw, dir.join("was")).unwrap();
+        symlink(dir.join("other"), &raw).unwrap();
+        let err = mount_in_own_ns(m, dir.join("root")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(!dir.join("root/app/which").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bind_source_swapped_for_a_symlink_after_its_check_is_refused() {
+        let vm = std::env::temp_dir().join(format!("kiri-vm-swap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&vm);
+        fs::create_dir_all(vm.join("mnt/mac/Users/alice/proj/data")).unwrap();
+        fs::create_dir_all(vm.join("mnt/mac/unshared/secret")).unwrap();
+        let raw = "/mnt/mac/Users/alice/proj/data";
+        check_vm_mount_source_for(raw, true, &vm).unwrap();
+        // What passed is what gets held.
+        let held = pin_mount_source_for(raw, true, &vm).unwrap();
+        let real = fs::read_link(format!("/proc/self/fd/{}", held.as_raw_fd())).unwrap();
+        assert_eq!(real, fs::canonicalize(vm.join("mnt/mac/Users/alice/proj/data")).unwrap());
+        // The container swaps a component between the check and the mount.
+        fs::rename(vm.join("mnt/mac/Users/alice/proj/data"), vm.join("mnt/mac/Users/alice/proj/was")).unwrap();
+        std::os::unix::fs::symlink("../../../unshared/secret", vm.join("mnt/mac/Users/alice/proj/data")).unwrap();
+        let err = pin_mount_source_for(raw, true, &vm).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        // The descriptor taken before the swap still names the checked directory.
+        let real = fs::read_link(format!("/proc/self/fd/{}", held.as_raw_fd())).unwrap();
+        assert_eq!(real, fs::canonicalize(vm.join("mnt/mac/Users/alice/proj/was")).unwrap());
+        drop(held);
         let _ = fs::remove_dir_all(&vm);
     }
 
@@ -2603,8 +2723,8 @@ pub(super) fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m
         let at = inroot::open(root, t, Last::Dir)?;
         return sys::mount(c"tmpfs", &at.proc_path(), c"tmpfs", m.tmpfs_flags, Some(opts));
     }
-    let src = m.source.as_ref().expect("bind mounts have a source");
-    let src_path = Path::new(std::ffi::OsStr::from_bytes(src.to_bytes()));
+    let named = m.source.as_ref().expect("bind mounts have a source");
+    let src_path = Path::new(std::ffi::OsStr::from_bytes(named.to_bytes()));
     if is_cgroup_self_bind(root, src_path, t) {
         if !privileged || m.ro {
             if let Ok(at) = inroot::open(root, Path::new("sys/fs/cgroup"), Last::Exists) {
@@ -2616,6 +2736,11 @@ pub(super) fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m
         }
         return Ok(());
     }
+    // What passed the source check, not whatever the path names now.
+    let held = m.pinned.as_ref().map(|pin| reopen_pinned(named, pin)).transpose()?;
+    let held_c = held.as_ref().map(|fd| CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd())).expect("no NUL"));
+    let src = held_c.as_ref().unwrap_or(named);
+    let held_path = Path::new(std::ffi::OsStr::from_bytes(src.to_bytes()));
     let at = inroot::open(root, t, if m.dir { Last::Dir } else { Last::File })?;
     let target = at.proc_path();
     if m.dir && m.copy_up {
@@ -2647,9 +2772,9 @@ pub(super) fn apply_mount(root: BorrowedFd<'_>, image: Option<BorrowedFd<'_>>, m
         };
         if let Some(from_path) = from_path {
             let image_path = Path::new(std::ffi::OsStr::from_bytes(from_path.to_bytes()));
-            let empty = fs::read_dir(src_path).map(|mut d| d.next().is_none()).unwrap_or(false);
+            let empty = fs::read_dir(held_path).map(|mut d| d.next().is_none()).unwrap_or(false);
             if empty && image_path.is_dir() {
-                copy_tree(image_path, src_path)?;
+                copy_tree(image_path, held_path)?;
             }
         }
     }
@@ -2904,7 +3029,7 @@ fn report_fd(io: &ChildStdio) -> RawFd {
 /// of those it inherited: its standard streams (or terminal socket), which
 /// are also where it reports a failure; the network namespace it joins;
 /// the pipes it says "root ready" on, waits for its network on, and waits
-/// for its cgroup placement on. Every
+/// for its cgroup placement on; the bind sources it mounts. Every
 /// other descriptor it uses it opens itself, later (its root, the image's
 /// tree, its terminal). Standard input, output and error (0, 1, 2) always
 /// stay. Every field of `Prepared` is named, so a descriptor added to it
@@ -2918,7 +3043,7 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
         domainname: _,
         net_join,
         etc_files: _,
-        mounts: _,
+        mounts,
         net_ready,
         cwd: _,
         user: _,
@@ -2955,6 +3080,7 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
     fds.extend(root_ready.as_ref().map(AsRawFd::as_raw_fd));
     fds.extend(cgroup_ready.as_ref().map(AsRawFd::as_raw_fd));
     fds.extend(exec_ready.as_ref().map(AsRawFd::as_raw_fd));
+    fds.extend(mounts.iter().filter_map(|m| m.pinned.as_ref().map(AsRawFd::as_raw_fd)));
     fds
 }
 
@@ -3034,6 +3160,13 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio, close_first: &[
         apply_mount(root, image.as_ref().map(|f| f.as_fd()), m, p.privileged).unwrap_or_else(|e| fail(&format!("mount {}", m.target.to_string_lossy()), e));
     }
     drop(image);
+    // Each source is mounted now: a descriptor left open would reach it
+    // through the VM's tree, past the container's root and its `ro`.
+    for fd in p.mounts.iter().filter_map(|m| m.pinned.as_ref()) {
+        // SAFETY: this child's own copy; it never returns, so nothing
+        // closes the descriptor again.
+        unsafe { libc::close(fd.as_raw_fd()) };
+    }
 
     // pivot_root(".", ".") stacks the old root under the new one; detaching
     // it leaves only the container's filesystem visible.
@@ -3935,7 +4068,10 @@ mod tests {
         let joined = std::fs::File::open("/dev/null").unwrap();
         let (net_ready, go) = sys::pipe().unwrap();
         let (root_r, root_ready) = sys::pipe().unwrap();
-        let theirs = [joined.as_raw_fd(), net_ready.as_raw_fd(), root_ready.as_raw_fd()];
+        let source = super::pin_mount_source_for("/tmp", false, std::path::Path::new("/")).unwrap();
+        let theirs = [joined.as_raw_fd(), net_ready.as_raw_fd(), root_ready.as_raw_fd(), source.as_raw_fd()];
+        let bind = super::Mount { source: Some(c"/tmp".into()), target: c"tmp".into(), ro: false, dir: true, copy_up: false, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None, pinned: Some(source) };
+        p.mounts = vec![bind];
         p.net_join = Some(joined);
         p.net_ready = Some(net_ready);
         p.root_ready = Some(root_ready);
@@ -4648,7 +4784,7 @@ mod tests {
 
     #[test]
     fn mounts_go_parents_first_whatever_order_they_came_in() {
-        let m = |t: &str| super::Mount { source: None, target: std::ffi::CString::new(t).unwrap(), ro: false, dir: true, copy_up: false, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None };
+        let m = |t: &str| super::Mount { source: None, target: std::ffi::CString::new(t).unwrap(), ro: false, dir: true, copy_up: false, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None, pinned: None };
         let mut mounts = vec![m("app/node_modules"), m("app"), m("data"), m("app/cache/x"), m(".")];
         mounts.sort_by_key(|x| super::depth(&x.target));
         let order: Vec<_> = mounts.iter().map(|x| x.target.to_str().unwrap()).collect();
