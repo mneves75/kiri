@@ -295,10 +295,12 @@ pub struct IndexDamage {
     pub missing: Vec<String>,
 }
 
-/// The filesystem-safe hexadecimal part of a SHA-256 digest.
+/// The filesystem-safe hexadecimal part of a SHA-256 digest. Lowercase
+/// only, as OCI spells it: on a case-insensitive disk an uppercase spelling
+/// would name the same file under a different string.
 pub fn digest_hex(digest: &str) -> io::Result<&str> {
     let h = digest.strip_prefix("sha256:").unwrap_or_default();
-    if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if h.len() != 64 || !h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid sha256 digest {digest:?}")));
     }
     Ok(h)
@@ -608,9 +610,11 @@ impl Store {
             }
             Some(IndexDamage { copies, missing: names })
         };
-        if let Ok(dm) = fs::metadata(&self.root) {
-            let final_is = fs::metadata(&index_path).ok().map(|m| stamp_of(&m));
-            *self.damage_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((dir_stamp_of(&dm), final_is, dmg.clone()));
+        // Kept under the stamps read before the work: a copy made or removed
+        // meanwhile changes them, so the next call looks again instead of
+        // keeping an answer that missed it.
+        if let Some(ds) = dir_stamp {
+            *self.damage_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((ds, idx_stamp, dmg.clone()));
         }
         Ok(dmg)
     }
@@ -648,6 +652,13 @@ impl Store {
     pub fn put_images(&self, new_images: Vec<Image>) -> io::Result<()> {
         if new_images.is_empty() {
             return Ok(());
+        }
+        // A name pinned by digest is a promise about content: `docker run
+        // repo@sha256:D` finds it by that name and pulls nothing. Only the
+        // registry manifest (or index) the image came from may be that D, so no
+        // archive, build or tag can claim one it is not.
+        if let Some(bad) = new_images.iter().find(|i| i.name.rsplit_once('@').is_some_and(|(_, d)| d != i.digest && Some(d) != i.index_digest.as_deref())) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: its digest names other content", bad.name)));
         }
         let _lock = self.lock_index()?;
         let mut images = self.read_locked()?;
@@ -902,10 +913,11 @@ impl Ingest {
     }
 
     /// Batched variant for [`crate::archive::load_platforms`]: flushes blob data
-    /// outside `BLOB_LOCK` with `sync_data` and relies on the subsequent
-    /// `Store::put_images` (`Durable::Now` = `F_FULLFSYNC` + `sync_dir`) as the
-    /// single hardware durability barrier for the whole archive. Also returns
-    /// the sniffed [`crate::diffid::LayerFormat`] from the streamed bytes.
+    /// with `sync_data`, outside `BLOB_LOCK`, so concurrent loads don't queue on
+    /// one disk flush. Every blob is still flushed before its rename: on Apple
+    /// targets std's `sync_data` is `F_FULLFSYNC`, as `sync_all` is; on Linux
+    /// it skips only the metadata flush. Also returns the
+    /// [`crate::diffid::LayerFormat`] sniffed from the streamed bytes.
     pub(crate) fn finish_pinned_batched(self) -> io::Result<(String, u64, Pin, crate::diffid::LayerFormat)> {
         self.finish_pinned_inner(false)
     }
@@ -1452,6 +1464,53 @@ mod tests {
         assert!(!has(&held_cfg), "unpinned old config went");
         drop(pin);
         assert_eq!(store.images().unwrap().iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["app:latest", "app:v1", "held:1"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// OCI spells a sha256 digest in lowercase hex. An uppercase spelling
+    /// named the same file on a case-insensitive disk (the Mac's default)
+    /// while the in-use check compares spellings, so a registry could make
+    /// a tag change or rmi delete another image's config: it names no blob.
+    #[test]
+    fn a_name_pinned_by_digest_must_be_the_images_own() {
+        let dir = std::env::temp_dir().join(format!("kiri-store-pinned-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        let (man, idx, other) = (format!("sha256:{}", "a".repeat(64)), format!("sha256:{}", "b".repeat(64)), format!("sha256:{}", "c".repeat(64)));
+        let img = |name: String, index: Option<&str>| Image {
+            name, digest: man.clone(), index_digest: index.map(str::to_owned), config_digest: other.clone(), layers: Vec::new(), size: 0,
+            platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(), mirror: None,
+        };
+        // What a pull by digest leaves: the manifest's, or the index's.
+        store.put_image(img(format!("alpine@{man}"), None)).unwrap();
+        store.put_image(img(format!("alpine:3@{idx}"), Some(&idx))).unwrap();
+        // Any other digest, the config's included, is refused and not recorded.
+        for d in [&other, &idx] {
+            let name = format!("postgres@{d}");
+            assert_eq!(store.put_image(img(name.clone(), None)).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert!(store.find(&name).unwrap().is_none());
+        }
+        assert!(store.put_images(vec![img("ok:1".into(), None), img(format!("x@{other}"), None)]).is_err());
+        assert!(store.find("ok:1").unwrap().is_none(), "one bad name refuses the whole batch");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uppercase_digest_names_no_blob() {
+        let root = scratch("uppercase-digest");
+        let _ = fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        let bytes = b"another image's config".to_vec();
+        let digest = sha256_digest(&bytes);
+        let mut w = store.blob_writer(&digest).unwrap();
+        w.write_all(&bytes).unwrap();
+        drop(w.finish_pinned().unwrap());
+
+        let upper = format!("sha256:{}", digest_hex(&digest).unwrap().to_ascii_uppercase());
+        assert!(digest_hex(&upper).is_err());
+        assert!(store.blob_path(&upper).is_err());
+        assert!(store.pin_existing(&upper, bytes.len() as u64).is_none());
+        assert!(store.pin_existing(&digest, bytes.len() as u64).is_some(), "the lowercase spelling still finds it");
         fs::remove_dir_all(&root).unwrap();
     }
 

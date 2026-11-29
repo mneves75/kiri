@@ -140,25 +140,6 @@ fn parse_repo_tag(tag: &str) -> io::Result<String> {
     Ok(r.short())
 }
 
-/// Parses a `manifest.json` `RepoTags` entry on `docker load`. Besides plain
-/// `repo:tag` references, accepts canonical `repo@sha256:<64-lowercase-hex>`
-/// references written by [`save`] ([`tagged`]) and `kiri import` (#377, #872)
-/// so digest-pinned images round-trip and stay addressable by `repo@sha256:…`
-/// while [`from_config`] keeps `digest == config_digest` (`RepoDigests` empty,
-/// preserving #506).
-fn parse_docker_ref(tag: &str) -> io::Result<String> {
-    let r = Reference::parse(tag).map_err(|e| invalid(e.to_string()))?;
-    if r.is_digest() {
-        let hex = crate::store::digest_hex(&r.reference).map_err(|e| invalid(e.to_string()))?;
-        if !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            return Err(invalid(format!("invalid repo digest: {tag}")));
-        }
-    } else if tag.contains('@') {
-        return Err(invalid(format!("invalid repo tag: {tag}")));
-    }
-    Ok(r.short())
-}
-
 fn load_docker(store: &Store, files: &ArchiveFiles, manifest: &[u8]) -> io::Result<Vec<Image>> {
     let entries: Vec<Value> = serde_json::from_slice(manifest).map_err(|e| invalid(format!("manifest.json: {e}")))?;
     let mut loaded = Vec::new();
@@ -178,7 +159,9 @@ fn load_docker(store: &Store, files: &ArchiveFiles, manifest: &[u8]) -> io::Resu
         store.check_diff_ids_with(&config, &layers, &|| false)?;
         let mut names = Vec::new();
         for t in m["RepoTags"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            names.push(parse_docker_ref(t)?);
+            // Never `repo@sha256:…`, as in Docker: the archive cannot
+            // prove its content is what a registry served under that digest.
+            names.push(parse_repo_tag(t)?);
         }
         // An untagged image is known by its id.
         let names = if names.is_empty() { vec![config_digest.clone()] } else { names };
@@ -431,12 +414,14 @@ pub fn save(store: &Store, images: &[Image], out: impl Write) -> io::Result<()> 
     let mut by_config: Vec<(&Image, Vec<String>)> = Vec::new();
     for i in images {
         match by_config.iter_mut().find(|(first, _)| first.config_digest == i.config_digest) {
+            // An id, or a name pinned by digest, is no tag: Docker writes
+            // neither, and no load would take it back.
             Some((_, tags)) => {
-                if !i.name.starts_with("sha256:") {
+                if !untagged(&i.name) {
                     tags.push(i.name.clone());
                 }
             }
-            None => by_config.push((i, if i.name.starts_with("sha256:") { vec![] } else { vec![i.name.clone()] })),
+            None => by_config.push((i, if untagged(&i.name) { vec![] } else { vec![i.name.clone()] })),
         }
     }
     for (image, tags) in &by_config {
@@ -471,10 +456,14 @@ pub fn save(store: &Store, images: &[Image], out: impl Write) -> io::Result<()> 
     tar.into_inner()?.flush()
 }
 
+fn untagged(name: &str) -> bool {
+    name.starts_with("sha256:") || name.contains('@')
+}
+
 /// `alpine` → `alpine:latest`, as RepoTags spell it.
 fn tagged(name: &str) -> String {
     let last = name.rsplit('/').next().unwrap_or(name);
-    if last.contains(':') || name.contains('@') { name.to_owned() } else { format!("{name}:latest") }
+    if last.contains(':') { name.to_owned() } else { format!("{name}:latest") }
 }
 
 fn declared_layer_format(media_type: &str) -> Option<crate::diffid::LayerFormat> {
@@ -1225,7 +1214,9 @@ mod tests {
         let store = Store::open(&dir).unwrap();
         let config = br#"{"architecture":"amd64","os":"linux","config":{},"rootfs":{"type":"layers","diff_ids":[]}}"#;
         let upper_digest = format!("alpine@sha256:{}", "A".repeat(64));
-        for bad_tag in ["evil\".com/x:1", "alpine@sha256:short", "alpine@md5:1234", "alpine@notadigest", upper_digest.as_str()] {
+        let digest_tag = format!("alpine@sha256:{}", "a".repeat(64));
+        let hub_digest = format!("docker.io/library/postgres@sha256:{}", "b".repeat(64));
+        for bad_tag in ["evil\".com/x:1", "alpine@sha256:short", "alpine@md5:1234", "alpine@notadigest", upper_digest.as_str(), digest_tag.as_str(), hub_digest.as_str()] {
             let manifest = json!([{"Config": "cfg.json", "RepoTags": [bad_tag], "Layers": []}]);
             let mut b = tar::Builder::new(Vec::new());
             add_file(&mut b, "cfg.json", config);
@@ -1240,11 +1231,10 @@ mod tests {
     }
 
     #[test]
-    fn loads_and_round_trips_digest_pinned_references_without_forging_repo_digests() {
+    fn a_saved_image_pinned_by_digest_loads_back_by_its_id_only() {
         let dir = scratch();
         let src = Store::open(dir.join("src")).unwrap();
         let dst = Store::open(dir.join("dst")).unwrap();
-
         let mut lb = tar::Builder::new(Vec::new());
         add_file(&mut lb, "app.txt", b"digest-pinned\n");
         let layer_bytes = lb.into_inner().unwrap();
@@ -1256,36 +1246,20 @@ mod tests {
             "rootfs": {"type": "layers", "diff_ids": [&layer_digest]},
         });
         let (cfg_digest, _) = put(&src, &serde_json::to_vec(&config).unwrap());
-        let pinned = format!("mirror.gcr.io/library/alpine@sha256:{}", "e".repeat(64));
-        let image = from_config(
-            pinned.clone(),
-            &cfg_digest,
-            &config,
-            vec![Layer { digest: layer_digest, size: layer_size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }],
-        );
+        let manifest = format!("sha256:{}", "e".repeat(64));
+        let pinned = format!("mirror.gcr.io/library/alpine@{manifest}");
+        let layers = vec![Layer { digest: layer_digest, size: layer_size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }];
+        // As a pull by digest leaves it: the manifest's digest is the name's.
+        let image = Image { digest: manifest, ..from_config(pinned.clone(), &cfg_digest, &config, layers) };
         src.put_image(image.clone()).unwrap();
-
+        let tagged = image.tagged("alpine:kept".into());
+        src.put_image(tagged.clone()).unwrap();
         let mut tarball = Vec::new();
-        save(&src, &[image], &mut tarball).unwrap();
+        save(&src, &[image, tagged], &mut tarball).unwrap();
         let loaded = load(&dst, tarball.as_slice()).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].name, pinned);
-        assert_eq!(loaded[0].repo_digest(), None);
-        assert_eq!(dst.find(&pinned).unwrap().unwrap().config_digest, cfg_digest);
-
-        // Docker Hub short form normalizes (`docker.io/library/alpine@sha256:...` -> `alpine@sha256:...`).
-        let hub_pinned = format!("docker.io/library/alpine@sha256:{}", "b".repeat(64));
-        let short_pinned = format!("alpine@sha256:{}", "b".repeat(64));
-        let cfg_raw = br#"{"architecture":"amd64","os":"linux","config":{},"rootfs":{"type":"layers","diff_ids":[]}}"#;
-        let manifest = json!([{"Config": "cfg.json", "RepoTags": [hub_pinned], "Layers": []}]);
-        let mut b = tar::Builder::new(Vec::new());
-        add_file(&mut b, "cfg.json", cfg_raw);
-        add_file(&mut b, "manifest.json", &serde_json::to_vec(&manifest).unwrap());
-        let loaded2 = load(&dst, b.into_inner().unwrap().as_slice()).unwrap();
-        assert_eq!(loaded2[0].name, short_pinned);
-        assert_eq!(loaded2[0].repo_digest(), None);
-        assert!(dst.find(&short_pinned).unwrap().is_some());
-
+        assert_eq!(loaded.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["alpine:kept"]);
+        assert!(dst.find(&pinned).unwrap().is_none(), "the digest name is the registry's to give");
+        assert_eq!(dst.find("alpine:kept").unwrap().unwrap().config_digest, cfg_digest);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

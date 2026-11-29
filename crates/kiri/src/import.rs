@@ -243,18 +243,26 @@ fn pipe_with(mut from: Command, mut to: Command, from_ctx: &str, allow_file_chan
     Ok(())
 }
 
-/// `docker --context src save IMAGE | docker --context kiri load`. What
-/// `docker save` writes for an image pinned by digest (`repo@sha256:…`)
-/// has no name, so Kiri would know it only by its id and the container
-/// that names it would not find it (#377): its manifest gets the name.
+/// `docker --context src save IMAGE | docker --context kiri load`. An image
+/// pinned by digest (`repo@sha256:…`) is pulled by that digest instead: an
+/// archive cannot prove it holds what the registry served under it, so no
+/// load takes such a name (#377), and the pull checks it.
 pub fn image(source: &str, name: &str) -> io::Result<()> {
     let ctx = known(source)?;
+    let kiri = crate::flavor::CONTEXT.get();
+    if name.contains('@') {
+        let out = cli()?.args(["--context", kiri, "pull", "-q", name]).stdin(Stdio::null()).output()?;
+        if !out.status.success() {
+            let said = String::from_utf8_lossy(&out.stderr);
+            return Err(io::Error::other(format!("pulling it by its digest: {}", said.trim())));
+        }
+        return Ok(());
+    }
     let mut save = cli()?;
     save.args(["--context", ctx, "save", name]);
     let mut load = cli()?;
-    load.args(["--context", crate::flavor::CONTEXT.get(), "load", "-q"]);
-    let named = name.contains('@').then_some(name);
-    pipe(save, load, ctx, |from, to| retar(from, to, named))
+    load.args(["--context", kiri, "load", "-q"]);
+    pipe(save, load, ctx, |from, to| retar(from, to))
 }
 
 /// A tar number field: octal while it fits, else GNU base-256 (a first
@@ -311,31 +319,6 @@ fn pax_record(k: &str, v: &str) -> Vec<u8> {
     format!("{n} {k}={v}\n").into_bytes()
 }
 
-/// Rewrites `size` records in `data` to `new_size`, keeping every other pax
-/// record's raw bytes unchanged (including binary `SCHILY.xattr.*` values).
-fn rewrite_pax_size(data: &[u8], new_size: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 16);
-    let mut rest = data;
-    let mut replaced = false;
-    while let Some(sp) = rest.iter().position(|b| *b == b' ') {
-        let Some(len) = std::str::from_utf8(&rest[..sp]).ok().and_then(|l| l.parse::<usize>().ok()).filter(|l| *l > sp + 1 && *l <= rest.len()) else { break };
-        let record = &rest[sp + 1..len];
-        let record = record.strip_suffix(b"\n").unwrap_or(record);
-        if record.iter().position(|b| *b == b'=').is_some_and(|eq| &record[..eq] == b"size") {
-            out.extend_from_slice(&pax_record("size", new_size));
-            replaced = true;
-        } else {
-            out.extend_from_slice(&rest[..len]);
-        }
-        rest = &rest[len..];
-    }
-    out.extend_from_slice(rest);
-    if !replaced {
-        out.extend_from_slice(&pax_record("size", new_size));
-    }
-    out
-}
-
 fn update_checksum(h: &mut [u8; 512]) {
     h[148..156].fill(b' ');
     let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
@@ -352,43 +335,34 @@ fn write_small(to: &mut impl Write, h: &[u8; 512], data: &[u8]) -> io::Result<()
 /// size, uid and gid are written into the next entry's own header as well:
 /// `docker cp` puts a size of 8 GiB or more and an owner above 2097151 only
 /// there, and busybox tar reads pax for names alone, so it would take a
-/// big file's zeros for the archive's end and report success. With `name`,
-/// each image in a `docker save` manifest.json gets that name too. The
-/// stream must reach the archive's end: one cut short is an error.
-fn retar(mut from: impl Read, mut to: impl Write, name: Option<&str>) -> io::Result<()> {
+/// big file's zeros for the archive's end and report success. The stream
+/// must reach the archive's end: one cut short is an error.
+fn retar(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
     let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("tar stream: {what}"));
-    let text = |b: &[u8]| String::from_utf8_lossy(b.split(|c| *c == 0).next().unwrap_or_default()).trim().to_owned();
     let cut = |what: &'static str| move |e: io::Error| if e.kind() == io::ErrorKind::UnexpectedEof { bad(&format!("cut off inside {what}")) } else { e };
     let mut h = [0u8; 512];
     // What a pax header said, for the entry after it.
     let mut pax: Vec<(String, String)> = Vec::new();
     let mut pax_bytes = 0usize;
-    let mut pending_pax: Option<([u8; 512], Vec<u8>)> = None;
     loop {
         from.read_exact(&mut h).map_err(cut("a header, before the archive's end"))?;
         if h.iter().all(|b| *b == 0) {
-            if let Some((px_h, px_data)) = pending_pax.take() {
-                write_small(&mut to, &px_h, &px_data)?;
-            }
             to.write_all(&h)?;
             io::copy(&mut from, &mut to)?;
             return to.flush();
         }
         if h[156] == b'x' {
-            if let Some((px_h, px_data)) = pending_pax.take() {
-                write_small(&mut to, &px_h, &px_data)?;
-            }
             let size = get_number(&h[124..136]).ok_or_else(|| bad("a damaged header"))?;
             let padded = size.checked_next_multiple_of(512).ok_or_else(|| bad("a damaged header"))?;
             if size > 16 << 20 || pax_bytes.saturating_add(size as usize) > 16 << 20 {
-                return Err(bad("a header or manifest.json too large"));
+                return Err(bad("a header too large"));
             }
             let mut data = vec![0u8; padded as usize];
             from.read_exact(&mut data).map_err(cut("a pax header"))?;
             data.truncate(size as usize);
             pax_bytes += data.len();
             pax.extend(pax_records(&data));
-            pending_pax = Some((h, data));
+            write_small(&mut to, &h, &data)?;
             continue;
         }
         let mut changed = false;
@@ -398,64 +372,16 @@ fn retar(mut from: impl Read, mut to: impl Write, name: Option<&str>) -> io::Res
                 changed = true;
             }
         }
-        let pax_path = pax.iter().rfind(|(k, _)| k == "path").map(|(_, v)| v.clone());
         let size = get_number(&h[124..136]).ok_or_else(|| bad("a damaged header"))?;
         let padded = size.checked_next_multiple_of(512).ok_or_else(|| bad("a damaged header"))?;
-        let entry_path = match pax_path {
-            Some(p) => p,
-            None => match text(&h[345..500]) {
-                prefix if &h[257..263] == b"ustar\0" && !prefix.is_empty() => format!("{prefix}/{}", text(&h[..100])),
-                _ if text(&h[345..500]).is_empty() || &h[257..265] == b"ustar  \0" => text(&h[..100]),
-                _ => String::new(),
-            },
-        };
-        let manifest = name.is_some() && matches!(h[156], b'0' | 0) && entry_path.trim_start_matches("./") == "manifest.json";
-        if manifest && size > 16 << 20 {
-            return Err(bad("a header or manifest.json too large"));
-        }
-        let mut data = Vec::new();
-        if manifest {
-            data = vec![0u8; padded as usize];
-            from.read_exact(&mut data).map_err(cut("manifest.json"))?;
-            data.truncate(size as usize);
-        }
-        if let (true, Some(name)) = (manifest, name) {
-            let mut m: Value = serde_json::from_slice(&data).map_err(|e| bad(&format!("manifest.json: {e}")))?;
-            for e in m.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
-                let mut tags = e.get("RepoTags").and_then(Value::as_array).cloned().unwrap_or_default();
-                if !tags.iter().any(|t| t == name) {
-                    tags.push(name.into());
-                    e.insert("RepoTags".into(), tags.into());
-                }
-            }
-            data = serde_json::to_vec(&m).map_err(io::Error::other)?;
-            put_number(&mut h[124..136], data.len() as u64);
-            changed = true;
-            if let Some((mut px_h, mut px_data)) = pending_pax.take() {
-                let new_size = data.len().to_string();
-                if pax.iter().any(|(k, v)| k == "size" && v != &new_size) {
-                    px_data = rewrite_pax_size(&px_data, &new_size);
-                    put_number(&mut px_h[124..136], px_data.len() as u64);
-                    update_checksum(&mut px_h);
-                }
-                write_small(&mut to, &px_h, &px_data)?;
-            }
-        }
         pax.clear();
         pax_bytes = 0;
-        if let Some((px_h, px_data)) = pending_pax.take() {
-            write_small(&mut to, &px_h, &px_data)?;
-        }
         if changed {
             update_checksum(&mut h);
         }
-        if manifest {
-            write_small(&mut to, &h, &data)?;
-        } else {
-            to.write_all(&h)?;
-            if io::copy(&mut (&mut from).take(padded), &mut to)? != padded {
-                return Err(bad("cut off inside a file's body"));
-            }
+        to.write_all(&h)?;
+        if io::copy(&mut (&mut from).take(padded), &mut to)? != padded {
+            return Err(bad("cut off inside a file's body"));
         }
     }
 }
@@ -885,7 +811,7 @@ fn copy_volume(read: Command, ctx: &str, name: &str, img: &str, allow_file_chang
     // the mark left on.
     let script = restore_script(gnu_tar(img));
     write.args(["--context", kiri, "run", "--rm", "-i", "--network", "none", "--label", HELPER, "-v", &dst_mount, "--pull", "never", "--entrypoint", "sh", img, "-c", &script]);
-    pipe_with(read, write, ctx, allow_file_changed, |from, to| retar(from, to, None))?;
+    pipe_with(read, write, ctx, allow_file_changed, |from, to| retar(from, to))?;
     let done = cli()?.args(["--context", kiri, "run", "--rm", "--network", "none", "--label", HELPER, "-v", &dst_mount, "--pull", "never", "--entrypoint", "rm", img, "-rf", "--", &format!("/to/{UNFINISHED}")]).stdout(Stdio::null()).stderr(Stdio::piped()).output()?;
     if !done.status.success() {
         return Err(io::Error::other(format!("kiri: {}", String::from_utf8_lossy(&done.stderr).trim())));
@@ -2238,7 +2164,7 @@ mod tests {
         b.append_data(&mut h2, "bin", &b"ok"[..]).unwrap();
         let input = b.into_inner().unwrap();
         let mut out = Vec::new();
-        super::retar(input.as_slice(), &mut out, None).unwrap();
+        super::retar(input.as_slice(), &mut out).unwrap();
         assert_eq!(out.len(), input.len());
         // The pax blocks pass through byte-for-byte unchanged, including binary values.
         assert_eq!(out[..1024], input[..1024]);
@@ -2276,19 +2202,19 @@ mod tests {
         let empty_tar = "dd if=/dev/zero bs=1024 count=1 2>/dev/null";
         let sink = "cat >/dev/null";
         // Clean stream, both exit 0: ok.
-        super::pipe_with(sh(empty_tar), sh(sink), "orbstack", false, |r, w| super::retar(r, w, None)).unwrap();
+        super::pipe_with(sh(empty_tar), sh(sink), "orbstack", false, |r, w| super::retar(r, w)).unwrap();
         // Source exits 1 without allow_file_changed: error.
-        let err = super::pipe_with(sh(&format!("{empty_tar}; echo changed >&2; exit 1")), sh(sink), "orbstack", false, |r, w| super::retar(r, w, None)).unwrap_err();
+        let err = super::pipe_with(sh(&format!("{empty_tar}; echo changed >&2; exit 1")), sh(sink), "orbstack", false, |r, w| super::retar(r, w)).unwrap_err();
         assert!(err.to_string().contains("changed"), "{err}");
         // Source exits 1 WITH allow_file_changed and complete tar: ok.
-        super::pipe_with(sh(&format!("{empty_tar}; echo changed >&2; exit 1")), sh(sink), "orbstack", true, |r, w| super::retar(r, w, None)).unwrap();
+        super::pipe_with(sh(&format!("{empty_tar}; echo changed >&2; exit 1")), sh(sink), "orbstack", true, |r, w| super::retar(r, w)).unwrap();
         // Source exits 1 WITH allow_file_changed but truncated/empty output: error.
-        assert!(super::pipe_with(sh("echo boom >&2; exit 1"), sh(sink), "orbstack", true, |r, w| super::retar(r, w, None)).is_err());
+        assert!(super::pipe_with(sh("echo boom >&2; exit 1"), sh(sink), "orbstack", true, |r, w| super::retar(r, w)).is_err());
         // Source exits 2 (fatal tar error) even WITH allow_file_changed: error.
-        let err = super::pipe_with(sh(&format!("{empty_tar}; echo fatal >&2; exit 2")), sh(sink), "orbstack", true, |r, w| super::retar(r, w, None)).unwrap_err();
+        let err = super::pipe_with(sh(&format!("{empty_tar}; echo fatal >&2; exit 2")), sh(sink), "orbstack", true, |r, w| super::retar(r, w)).unwrap_err();
         assert!(err.to_string().contains("fatal"), "{err}");
         // Writer exits non-zero: error.
-        let err = super::pipe_with(sh(empty_tar), sh("cat >/dev/null; echo diskfull >&2; exit 1"), "orbstack", false, |r, w| super::retar(r, w, None)).unwrap_err();
+        let err = super::pipe_with(sh(empty_tar), sh("cat >/dev/null; echo diskfull >&2; exit 1"), "orbstack", false, |r, w| super::retar(r, w)).unwrap_err();
         assert!(err.to_string().contains("diskfull"), "{err}");
     }
 
@@ -2398,61 +2324,6 @@ mod tests {
         assert!(plain["HostConfig"]["Binds"].is_null());
     }
 
-    // #377: an image pinned by digest gets its reference in the archive's
-    // manifest, so Kiri knows it by that name; the rest passes unchanged.
-    // (The tar crate is a test dependency of crates/kiri only.)
-    #[cfg(not(windows))]
-    #[test]
-    fn names_an_image_pinned_by_digest() {
-        let name = "ghcr.io/o/r@sha256:49dbca2bb9fc8e48bfc2cc5e039c0e867ca32012f6c739d07b8b0ad603b0d9c8";
-        let layer: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
-        let mut b = tar::Builder::new(Vec::new());
-        let mut add = |path: &str, data: &[u8], pax: bool| {
-            if pax {
-                b.append_pax_extensions([("size", data.len().to_string().as_bytes())]).unwrap();
-            }
-            let mut h = tar::Header::new_ustar();
-            h.set_size(data.len() as u64);
-            h.set_mode(0o644);
-            h.set_cksum();
-            b.append_data(&mut h, path, data).unwrap();
-        };
-        add("blobs/sha256/aa", &layer, true);
-        add("manifest.json", br#"[{"Config":"blobs/sha256/cc","RepoTags":null,"Layers":["blobs/sha256/aa"]}]"#, false);
-        add("index.json", b"{}", false);
-        let input = b.into_inner().unwrap();
-        let mut out = Vec::new();
-        super::retar(input.as_slice(), &mut out, Some(name)).unwrap();
-        let mut seen = Vec::new();
-        for e in tar::Archive::new(out.as_slice()).entries().unwrap() {
-            let mut e = e.unwrap();
-            let path = e.path().unwrap().to_string_lossy().into_owned();
-            let mut data = Vec::new();
-            std::io::Read::read_to_end(&mut e, &mut data).unwrap();
-            match path.as_str() {
-                "blobs/sha256/aa" => assert_eq!(data, layer),
-                "manifest.json" => {
-                    let m: serde_json::Value = serde_json::from_slice(&data).unwrap();
-                    assert_eq!(m[0]["RepoTags"], serde_json::json!([name]));
-                    assert_eq!(m[0]["Layers"][0], "blobs/sha256/aa");
-                }
-                _ => assert_eq!(data, b"{}"),
-            }
-            seen.push(path);
-        }
-        assert_eq!(seen, ["blobs/sha256/aa", "manifest.json", "index.json"]);
-        // Cut short: an error, never a quiet half.
-        assert!(super::retar(&input[..1024], &mut Vec::new(), Some(name)).is_err());
-        // A manifest that is not a list of objects is left as it is, not a panic.
-        let mut b = tar::Builder::new(Vec::new());
-        let mut h = tar::Header::new_ustar();
-        h.set_size(10);
-        h.set_cksum();
-        b.append_data(&mut h, "manifest.json", &b"[1,\"x\",{}]"[..]).unwrap();
-        let odd = b.into_inner().unwrap();
-        let mut out = Vec::new();
-        super::retar(odd.as_slice(), &mut out, Some(name)).unwrap();
-    }
     // Big numbers in tar headers: octal while they fit, GNU base-256 after.
     #[test]
     fn writes_tar_numbers() {
@@ -2490,14 +2361,14 @@ mod tests {
         // pax header, its records, the file's header, its body: then the end.
         let end = 512 + 512 + 512 + 1536;
         assert!(whole[end..].iter().all(|b| *b == 0));
-        let err = |at: usize| super::retar(&whole[..at], &mut Vec::new(), None).unwrap_err().to_string();
+        let err = |at: usize| super::retar(&whole[..at], &mut Vec::new()).unwrap_err().to_string();
         assert!(err(512 + 10).contains("inside a pax header"), "{}", err(512 + 10));
         assert!(err(1536 + 700).contains("inside a file's body"), "{}", err(1536 + 700));
         assert!(err(end).contains("before the archive's end"), "{}", err(end));
         for at in 0..=end {
-            assert!(super::retar(&whole[..at], &mut Vec::new(), None).is_err(), "a cut at {at} passed");
+            assert!(super::retar(&whole[..at], &mut Vec::new()).is_err(), "a cut at {at} passed");
         }
-        super::retar(whole.as_slice(), &mut Vec::new(), None).unwrap();
+        super::retar(whole.as_slice(), &mut Vec::new()).unwrap();
     }
 
     // Records are read by their length: a value holding " size=" is no size.
@@ -2561,7 +2432,7 @@ mod tests {
         input.truncate(cut);
         input.extend_from_slice(&tail);
         let mut out = Vec::new();
-        super::retar(input.as_slice(), &mut out, None).unwrap();
+        super::retar(input.as_slice(), &mut out).unwrap();
         assert_eq!(out.len(), input.len());
         // Each header as a reader that ignores pax sees it.
         let first = &out[1024..1536];
@@ -2792,117 +2663,7 @@ mod tests {
     }
 
     #[test]
-    fn updates_pax_size_for_manifest_and_keeps_raw_pax_when_unchanged() {
-        let name = "ghcr.io/o/r@sha256:49dbca2bb9fc8e48bfc2cc5e039c0e867ca32012f6c739d07b8b0ad603b0d9c8";
-        let manifest = br#"[{"Config":"blobs/sha256/cc","RepoTags":null,"Layers":["blobs/sha256/aa"]}]"#;
-        let entry = |prefix: &[u8], path: &[u8], typeflag: u8, body: &[u8]| {
-            let mut h = [0u8; 512];
-            h[..path.len()].copy_from_slice(path);
-            h[345..345 + prefix.len()].copy_from_slice(prefix);
-            super::put_number(&mut h[100..108], 0o644);
-            super::put_number(&mut h[124..136], body.len() as u64);
-            h[156] = typeflag;
-            h[257..263].copy_from_slice(b"ustar\0");
-            h[263..265].copy_from_slice(b"00");
-            super::update_checksum(&mut h);
-            let mut out = Vec::new();
-            super::write_small(&mut out, &h, body).unwrap();
-            out
-        };
-        let assert_valid_checksums = |tar_bytes: &[u8]| {
-            for block in tar_bytes.chunks_exact(512).filter(|b| b.iter().any(|c| *c != 0) && &b[257..263] == b"ustar\0") {
-                let mut check: [u8; 512] = block.try_into().unwrap();
-                let got = check[148..156].to_vec();
-                super::update_checksum(&mut check);
-                assert_eq!(got, check[148..156]);
-            }
-        };
-
-        // 1. PAX header with `size`, `mtime`, `path=./manifest.json`, and raw binary xattr:
-        //    rewrites `size` + header size + checksum while keeping binary xattr bytes intact,
-        //    and leaves the following `index.json` entry aligned.
-        let bin_xattr = b"29 SCHILY.xattr.user.bin=\x00\xff\xfe\n";
-        assert_eq!(bin_xattr.len(), 29);
-        let mut pax = Vec::new();
-        pax.extend_from_slice(&super::pax_record("mtime", "1700000000.5"));
-        pax.extend_from_slice(bin_xattr);
-        pax.extend_from_slice(&super::pax_record("path", "./manifest.json"));
-        pax.extend_from_slice(&super::pax_record("size", &manifest.len().to_string()));
-        let mut input = entry(b"", b"PaxHeader/manifest", b'x', &pax);
-        input.extend_from_slice(&entry(b"", b"truncated_name", b'0', manifest));
-        input.extend_from_slice(&entry(b"", b"index.json", b'0', b"{}"));
-        input.extend_from_slice(&[0u8; 1024]);
-
-        let mut out = Vec::new();
-        super::retar(input.as_slice(), &mut out, Some(name)).unwrap();
-        assert_valid_checksums(&out);
-
-        let pax_len = super::get_number(&out[124..136]).unwrap() as usize;
-        let pax_payload = &out[512..512 + pax_len];
-        assert!(pax_payload.windows(bin_xattr.len()).any(|w| w == bin_xattr), "raw binary xattr preserved");
-        assert!(out[512 + pax_len..1024].iter().all(|b| *b == 0));
-        let recs = super::pax_records(pax_payload);
-        let pax_size: usize = recs.iter().rfind(|(k, _)| k == "size").unwrap().1.parse().unwrap();
-        let ustar_size = super::get_number(&out[1024 + 124..1024 + 136]).unwrap() as usize;
-        assert_eq!(pax_size, ustar_size);
-        assert!(pax_size > manifest.len());
-        let m: serde_json::Value = serde_json::from_slice(&out[1536..1536 + pax_size]).unwrap();
-        assert_eq!(m[0]["RepoTags"], serde_json::json!([name]));
-        let next_hdr = 1536 + pax_size.next_multiple_of(512);
-        assert_eq!(&out[next_hdr..next_hdr + 11], b"index.json\0");
-        assert_eq!(&out[next_hdr + 512..next_hdr + 514], b"{}");
-
-        #[cfg(not(windows))]
-        {
-            let mut seen = Vec::new();
-            for e in tar::Archive::new(out.as_slice()).entries().unwrap() {
-                let mut e = e.unwrap();
-                let p = e.path().unwrap().to_string_lossy().into_owned();
-                let mut body = Vec::new();
-                std::io::Read::read_to_end(&mut e, &mut body).unwrap();
-                seen.push((p, body));
-            }
-            assert_eq!(seen.len(), 2);
-            assert_eq!(seen[0].0.trim_start_matches("./"), "manifest.json");
-            let parsed: serde_json::Value = serde_json::from_slice(&seen[0].1).unwrap();
-            assert_eq!(parsed[0]["RepoTags"], serde_json::json!([name]));
-            assert_eq!(seen[1], ("index.json".to_owned(), b"{}".to_vec()));
-        }
-
-        // 2. PAX header WITHOUT `size` on `manifest.json` (matched via USTAR prefix `.` + `manifest.json`
-        //    when no PAX `path` is set): raw PAX header & payload stay byte-for-byte unchanged.
-        let mut pax_no_size = Vec::new();
-        pax_no_size.extend_from_slice(&super::pax_record("mtime", "1700000000.25"));
-        pax_no_size.extend_from_slice(bin_xattr);
-        let raw_pax_blocks = entry(b"", b"PaxHeader/manifest.json", b'x', &pax_no_size);
-        let mut input2 = raw_pax_blocks.clone();
-        input2.extend_from_slice(&entry(b".", b"manifest.json", b'0', manifest));
-        input2.extend_from_slice(&[0u8; 1024]);
-        let mut out2 = Vec::new();
-        super::retar(input2.as_slice(), &mut out2, Some(name)).unwrap();
-        assert_eq!(&out2[..raw_pax_blocks.len()], raw_pax_blocks.as_slice(), "PAX header untouched when no size record");
-        let ustar_size2 = super::get_number(&out2[1024 + 124..1024 + 136]).unwrap() as usize;
-        let m2: serde_json::Value = serde_json::from_slice(&out2[1536..1536 + ustar_size2]).unwrap();
-        assert_eq!(m2[0]["RepoTags"], serde_json::json!([name]));
-
-        // 3. PAX `size` already matches rewritten `manifest.json` length: raw PAX bytes stay untouched.
-        let already = serde_json::to_vec(&serde_json::json!([{"Config":"blobs/sha256/cc","Layers":["blobs/sha256/aa"],"RepoTags":[name]}])).unwrap();
-        let mut pax_same = Vec::new();
-        pax_same.extend_from_slice(bin_xattr);
-        pax_same.extend_from_slice(&super::pax_record("size", &already.len().to_string()));
-        let same_pax_blocks = entry(b"", b"PaxHeader/manifest.json", b'x', &pax_same);
-        let mut input3 = same_pax_blocks.clone();
-        input3.extend_from_slice(&entry(b"", b"manifest.json", b'0', &already));
-        input3.extend_from_slice(&[0u8; 1024]);
-        let mut out3 = Vec::new();
-        super::retar(input3.as_slice(), &mut out3, Some(name)).unwrap();
-        assert_eq!(&out3[..same_pax_blocks.len()], same_pax_blocks.as_slice(), "PAX header untouched when size unchanged");
-    }
-
-    #[test]
     fn pax_rfind_precedence_and_consecutive_x_headers() {
-        let name = "ghcr.io/o/r@sha256:49dbca2bb9fc8e48bfc2cc5e039c0e867ca32012f6c739d07b8b0ad603b0d9c8";
-        let manifest = br#"[{"Config":"blobs/sha256/cc","RepoTags":null,"Layers":["blobs/sha256/aa"]}]"#;
         let entry = |path: &[u8], typeflag: u8, size_override: Option<u64>, body: &[u8]| {
             let mut h = [0u8; 512];
             h[..path.len()].copy_from_slice(path);
@@ -2917,7 +2678,7 @@ mod tests {
             out
         };
 
-        // 1. Duplicate keys in one PAX header: last `size`, `uid`, `gid`, and `path` win (`rfind`).
+        // 1. Duplicate keys in one PAX header: last `size`, `uid`, and `gid` win (`rfind`).
         let mut dup_pax = Vec::new();
         dup_pax.extend_from_slice(&super::pax_record("size", "99999"));
         dup_pax.extend_from_slice(&super::pax_record("size", "5"));
@@ -2925,31 +2686,29 @@ mod tests {
         dup_pax.extend_from_slice(&super::pax_record("uid", "3000000"));
         dup_pax.extend_from_slice(&super::pax_record("gid", "222"));
         dup_pax.extend_from_slice(&super::pax_record("gid", "3000001"));
-        dup_pax.extend_from_slice(&super::pax_record("path", "manifest.json"));
-        dup_pax.extend_from_slice(&super::pax_record("path", "sub/manifest.json"));
-        let mut input = entry(b"manifest.json", b'x', None, &dup_pax);
-        // Even though USTAR says `manifest.json` and the first PAX `path` said `manifest.json`,
-        // the last PAX `path` is `sub/manifest.json`, so `retar` must NOT parse `hello` as JSON.
-        input.extend_from_slice(&entry(b"manifest.json", b'0', Some(0), b"hello"));
+        let x = entry(b"PaxHeader/file", b'x', None, &dup_pax);
+        let mut input = x.clone();
+        input.extend_from_slice(&entry(b"file", b'0', Some(0), b"hello"));
         input.extend_from_slice(&[0u8; 1024]);
         let mut out = Vec::new();
-        super::retar(input.as_slice(), &mut out, Some(name)).unwrap();
+        super::retar(input.as_slice(), &mut out).unwrap();
+        assert_eq!(&out[..1024], x.as_slice());
         let file_hdr = &out[1024..1536];
         assert_eq!(super::get_number(&file_hdr[124..136]), Some(5));
         assert_eq!(super::get_number(&file_hdr[108..116]), Some(3_000_000));
         assert_eq!(super::get_number(&file_hdr[116..124]), Some(3_000_001));
         assert_eq!(&out[1536..1541], b"hello");
 
-        // 2. Consecutive `'x'` headers before `manifest.json`, plus trailing `'x'` before EOF:
-        //    first `'x'` carries `path` + `size` + `uid=100`, second `'x'` overrides `uid=3000002`
-        //    and has no `size` of its own; both `'x'` headers are emitted and the second gets the
-        //    updated `size` so downstream PAX readers see the rewritten manifest length.
+        // 2. Consecutive `'x'` headers before a file, plus a trailing `'x'` before EOF:
+        //    the first `'x'` carries `path` + `size` + `uid=100`, the second overrides
+        //    `uid=3000002` and has no `size` of its own; both are emitted intact.
+        let body = br#"[{"Config":"blobs/sha256/cc","RepoTags":null,"Layers":["blobs/sha256/aa"]}]"#;
         let mut pax1 = Vec::new();
         pax1.extend_from_slice(&super::pax_record("path", "other.txt"));
         pax1.extend_from_slice(&super::pax_record("path", "manifest.json"));
         pax1.extend_from_slice(&super::pax_record("uid", "100"));
         pax1.extend_from_slice(&super::pax_record("gid", "3000005"));
-        pax1.extend_from_slice(&super::pax_record("size", &manifest.len().to_string()));
+        pax1.extend_from_slice(&super::pax_record("size", &body.len().to_string()));
         let mut pax2 = Vec::new();
         pax2.extend_from_slice(&super::pax_record("uid", "3000002"));
         pax2.extend_from_slice(&super::pax_record("mtime", "1700000001"));
@@ -2961,35 +2720,30 @@ mod tests {
         let mut input2 = Vec::new();
         input2.extend_from_slice(&x1);
         input2.extend_from_slice(&x2);
-        input2.extend_from_slice(&entry(b"ignored", b'0', Some(0), manifest));
+        input2.extend_from_slice(&entry(b"ignored", b'0', Some(0), body));
         input2.extend_from_slice(&x_eof);
         input2.extend_from_slice(&[0u8; 1024]);
 
         let mut out2 = Vec::new();
-        super::retar(input2.as_slice(), &mut out2, Some(name)).unwrap();
-        // First `'x'` flushed intact at offset 0.
+        super::retar(input2.as_slice(), &mut out2).unwrap();
         assert_eq!(&out2[..1024], x1.as_slice());
-        // Second `'x'` at offset 1024 carries the updated `size` overriding `x1`.
-        let pax2_len = super::get_number(&out2[1024 + 124..1024 + 136]).unwrap() as usize;
-        let recs2 = super::pax_records(&out2[1536..1536 + pax2_len]);
-        let updated_size: usize = recs2.iter().rfind(|(k, _)| k == "size").unwrap().1.parse().unwrap();
-        // Manifest USTAR header at offset 2048 has overridden uid from `x2`, gid from `x1`, and updated size.
-        let mh = &out2[2048..2560];
-        assert_eq!(super::get_number(&mh[108..116]), Some(3_000_002));
-        assert_eq!(super::get_number(&mh[116..124]), Some(3_000_005));
-        assert_eq!(super::get_number(&mh[124..136]), Some(updated_size as u64));
-        let m: serde_json::Value = serde_json::from_slice(&out2[2560..2560 + updated_size]).unwrap();
-        assert_eq!(m[0]["RepoTags"], serde_json::json!([name]));
+        assert_eq!(&out2[1024..2048], x2.as_slice());
+        // The file's USTAR header at 2048 has uid from `x2`, gid and size from `x1`.
+        let fh = &out2[2048..2560];
+        assert_eq!(super::get_number(&fh[108..116]), Some(3_000_002));
+        assert_eq!(super::get_number(&fh[116..124]), Some(3_000_005));
+        assert_eq!(super::get_number(&fh[124..136]), Some(body.len() as u64));
+        assert_eq!(&out2[2560..2560 + body.len()], body.as_slice());
         // Orphan `'x'` before EOF is flushed intact right before the 1024-byte zero trailer.
-        let orphan_off = 2560 + updated_size.next_multiple_of(512);
+        let orphan_off = 2560 + body.len().next_multiple_of(512);
         assert_eq!(&out2[orphan_off..orphan_off + 1024], x_eof.as_slice());
         assert_eq!(&out2[orphan_off + 1024..], &[0u8; 1024]);
 
-        // Also verify `read_entry` resolves consecutive `'x'` headers + rewritten `size` cleanly.
+        // `read_entry` resolves consecutive `'x'` headers: last `path`, size from `x1`.
         let mut reader = out2.as_slice();
         let e = super::read_entry(&mut reader).unwrap().unwrap();
         assert_eq!(e.name, "manifest.json");
-        assert_eq!(e.size, updated_size as u64);
+        assert_eq!(e.size, body.len() as u64);
     }
 
     #[test]
@@ -3028,7 +2782,7 @@ mod tests {
                 raw[257..263].copy_from_slice(b"ustar\0");
                 raw[263..265].copy_from_slice(b"00");
                 super::update_checksum(raw[..512].as_mut().try_into().unwrap());
-                let err = super::retar(raw.as_slice(), &mut Vec::new(), None).unwrap_err();
+                let err = super::retar(raw.as_slice(), &mut Vec::new()).unwrap_err();
                 assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{typeflag:?} {bad:?}: {err}");
                 let mut r = raw.as_slice();
                 assert!(super::read_entry(&mut r).is_err(), "read_entry {typeflag:?} {bad:?}");
@@ -3045,78 +2799,8 @@ mod tests {
         super::write_small(&mut stream, &px_h, &pax_overflow).unwrap();
         stream.extend_from_slice(&f_h);
         stream.extend_from_slice(&[0u8; 1024]);
-        assert_eq!(super::retar(stream.as_slice(), &mut Vec::new(), None).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(super::retar(stream.as_slice(), &mut Vec::new()).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
         let mut sr = stream.as_slice();
         assert!(super::read_entry(&mut sr).is_err());
     }
-
-    // End-to-end check that `retar` rewriting a PAX-headed `manifest.json` for a
-    // digest-pinned reference (`repo@sha256:…`) loads cleanly into `kiri_image::Store`
-    // via `kiri_image::archive::load` without forging `RepoDigests` (#377, #506, #872).
-    #[cfg(not(windows))]
-    #[test]
-    fn retar_digest_pinned_pax_manifest_loads_into_store() {
-        use serde_json::json;
-        use sha2::Digest as _;
-        let dir = std::env::temp_dir().join(format!("kiri-import-pax-load-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let store = kiri_image::Store::open(&dir).unwrap();
-
-        let mut lb = tar::Builder::new(Vec::new());
-        let mut lh = tar::Header::new_ustar();
-        lh.set_size(3);
-        lh.set_mode(0o644);
-        lh.set_cksum();
-        lb.append_data(&mut lh, "hello.txt", &b"hi\n"[..]).unwrap();
-        let layer_bytes = lb.into_inner().unwrap();
-        let layer_hex: String = sha2::Sha256::digest(&layer_bytes).iter().map(|b| format!("{b:02x}")).collect();
-        let layer_digest = format!("sha256:{layer_hex}");
-        let config_bytes = serde_json::to_vec(&json!({
-            "architecture": "arm64",
-            "os": "linux",
-            "config": {"Cmd": ["sh"]},
-            "rootfs": {"type": "layers", "diff_ids": [layer_digest]},
-        }))
-        .unwrap();
-
-        // Pad `manifest.json` to 995 bytes so adding `RepoTags` crosses the 3->4 digit PAX size boundary.
-        let base_manifest = br#"[{"Config":"cfg.json","RepoTags":null,"Layers":["layer.tar"]"#;
-        let mut manifest_bytes = base_manifest.to_vec();
-        manifest_bytes.extend(std::iter::repeat_n(b' ', 995 - base_manifest.len() - 2));
-        manifest_bytes.extend_from_slice(b"}]");
-        assert_eq!(manifest_bytes.len(), 995);
-
-        let mut src_tar = tar::Builder::new(Vec::new());
-        src_tar
-            .append_pax_extensions([
-                ("path", &b"manifest.json"[..]),
-                ("size", manifest_bytes.len().to_string().as_bytes()),
-            ])
-            .unwrap();
-        let mut mh = tar::Header::new_ustar();
-        mh.set_size(manifest_bytes.len() as u64);
-        mh.set_mode(0o644);
-        mh.set_cksum();
-        src_tar.append_data(&mut mh, "manifest.json", manifest_bytes.as_slice()).unwrap();
-        for (name, bytes) in [("cfg.json", config_bytes.as_slice()), ("layer.tar", layer_bytes.as_slice())] {
-            let mut h = tar::Header::new_ustar();
-            h.set_size(bytes.len() as u64);
-            h.set_mode(0o644);
-            h.set_cksum();
-            src_tar.append_data(&mut h, name, bytes).unwrap();
-        }
-        let raw_save = src_tar.into_inner().unwrap();
-
-        let pinned = format!("mirror.gcr.io/library/alpine@sha256:{}", "e".repeat(64));
-        let mut retarred = Vec::new();
-        super::retar(raw_save.as_slice(), &mut retarred, Some(&pinned)).unwrap();
-
-        let loaded = kiri_image::archive::load(&store, retarred.as_slice()).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].name, pinned);
-        assert_eq!(loaded[0].repo_digest(), None, "loaded archive must not forge RepoDigests");
-        assert_eq!(store.find(&pinned).unwrap().unwrap().name, pinned);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
 }

@@ -13,9 +13,15 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### no issue Images & Engine: `docker load` takes tags only, as Moby does, and `kiri import` pulls digest-pinned images by digest (unreleased)
+- Fixes: no issue (`docker load` names an image only by its tags again, and `kiri import` pulls an image pinned by digest by that digest; hardening in the image store, the build mirror's load session, `images/create?fromSrc`, bind mount setup and the container list cache)
+- Caused: none known
+- Caused by: #1025
+- Check: `digest-image-by-reference`, `crates/kiri-image/src/store.rs`, `crates/kiri-image/src/archive.rs`, `crates/kiri/src/import.rs`, `crates/kiri/src/daemon/mirror.rs`, `crates/kiri/src/daemon/api.rs`, `crates/kiri-init/src/linux/container.rs`, `tests/tla/ListCache.tla`
+
 ### #377, #411, #872 Import & Images: strip OrbStack `/mnt/mac` bind prefix on macOS and accept canonical digest-pinned `RepoTags` in `docker load` (unreleased)
 - Fixes: #411 (`translate_bind_source_for` stripped Docker Desktop's `/host_mnt/` prefix on macOS but omitted OrbStack's `/mnt/mac/` prefix, so OrbStack containers recording `/mnt/mac/Users/...` binds were rejected by `guest_share_path` on import), #377 / #872 (`load_docker` rejected `@sha256:` entries in `manifest.json` `RepoTags`, breaking `kiri import` of digest-pinned images and `docker save | docker load` round-trips of digest-pinned images)
-- Caused: none known
+- Caused: `docker load` of digest-pinned `RepoTags` replaced by a pull by digest in `kiri import` (no issue)
 - Caused by: #835, #867
 - Check: `import-host-mnt-container`, `import-host-mnt-binds`, `import-host-mnt-reads`, `digest-image-by-reference`, `crates/kiri/src/import.rs`, `crates/kiri-image/src/archive.rs`
 
