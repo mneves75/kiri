@@ -239,6 +239,30 @@ fn with_records<T>(root: &Path, f: impl FnOnce(&mut Records) -> T) -> T {
     f(entry(&mut all, root))
 }
 
+/// Records an already SHA-256-verified uncompressed tar blob in the sidecar
+/// cache using its current on-disk `(len, mtime_sec, mtime_nsec)` stamp so
+/// `archive::load` avoids re-opening and re-hashing a tar layer it just
+/// streamed into the blob store.
+pub(crate) fn record_verified_tar(root: &Path, hex: &str, path: &Path, unpacked_len: u64, digest: &str) {
+    let Ok(meta) = fs::metadata(path) else { return };
+    let Some((len, mtime_sec, mtime_nsec)) = blob_stamp(&meta) else { return };
+    if len != unpacked_len {
+        return;
+    }
+    save_cached(
+        root,
+        hex,
+        CachedBlob {
+            len,
+            mtime_sec,
+            mtime_nsec,
+            format: LayerFormat::Tar,
+            unpacked_len,
+            diff_id: digest.to_owned(),
+        },
+    );
+}
+
 fn save_cached(root: &Path, hex: &str, cached: CachedBlob) {
     with_records(root, |r| {
         if r.seen.get(hex) == Some(&cached) {

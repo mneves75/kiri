@@ -37,8 +37,8 @@ pub fn load_with_platform(store: &Store, archive: impl Read, platform: Option<&P
 /// As [`load`], filtering a multi-platform OCI index to `platforms` when non-empty.
 pub fn load_platforms(store: &Store, archive: impl Read, platforms: &[Platform]) -> io::Result<Vec<Image>> {
     let mut tar = tar::Archive::new(BufReader::with_capacity(128 << 10, archive));
-    // Archive path → blob digest and size, for every regular file.
-    let mut files: HashMap<String, (String, u64)> = HashMap::new();
+    // Archive path → (blob digest, size, optionally sniffed layer format), for every regular file.
+    let mut files: HashMap<String, (String, u64, Option<crate::diffid::LayerFormat>)> = HashMap::new();
     let mut manifest: Option<Vec<u8>> = None;
     let mut index: Option<Vec<u8>> = None;
     let mut oci_layout: Option<Vec<u8>> = None;
@@ -83,7 +83,7 @@ pub fn load_platforms(store: &Store, archive: impl Read, platforms: &[Platform])
                         return Err(invalid(format!("archive blob {digest} is damaged: its bytes hash to {computed_digest}")));
                     }
                     pins.push(pin);
-                    files.insert(path, (digest, size));
+                    files.insert(path, (digest, size, None));
                     continue;
                 }
             }
@@ -94,12 +94,12 @@ pub fn load_platforms(store: &Store, archive: impl Read, platforms: &[Platform])
             io::copy(&mut entry, &mut w)?;
             // Held until its image is recorded: a removal of another image
             // that shares the blob must not delete it meanwhile.
-            let (digest, size, pin) = w.finish_pinned()?;
+            let (digest, size, pin, fmt) = w.finish_pinned_batched()?;
             pins.push(pin);
             if !before_digests.contains(digest.as_str()) {
                 ingested.insert(digest.clone());
             }
-            files.insert(path, (digest, size));
+            files.insert(path, (digest, size, Some(fmt)));
         }
         // A docker-archive has manifest.json; an OCI layout has index.json. A
         // hybrid has both, and docker's wins: that keeps existing loads intact.
@@ -122,11 +122,13 @@ pub fn load_platforms(store: &Store, archive: impl Read, platforms: &[Platform])
     read
 }
 
+type ArchiveFiles = HashMap<String, (String, u64, Option<crate::diffid::LayerFormat>)>;
+
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-fn lookup(files: &HashMap<String, (String, u64)>, path: &str) -> io::Result<(String, u64)> {
+fn lookup(files: &ArchiveFiles, path: &str) -> io::Result<(String, u64, Option<crate::diffid::LayerFormat>)> {
     files.get(path.trim_start_matches("./")).cloned().ok_or_else(|| invalid(format!("archive is missing {path}")))
 }
 
@@ -157,17 +159,20 @@ fn parse_docker_ref(tag: &str) -> io::Result<String> {
     Ok(r.short())
 }
 
-fn load_docker(store: &Store, files: &HashMap<String, (String, u64)>, manifest: &[u8]) -> io::Result<Vec<Image>> {
+fn load_docker(store: &Store, files: &ArchiveFiles, manifest: &[u8]) -> io::Result<Vec<Image>> {
     let entries: Vec<Value> = serde_json::from_slice(manifest).map_err(|e| invalid(format!("manifest.json: {e}")))?;
     let mut loaded = Vec::new();
     for m in &entries {
-        let (config_digest, _) = lookup(files, m["Config"].as_str().unwrap_or_default())?;
+        let (config_digest, _, _) = lookup(files, m["Config"].as_str().unwrap_or_default())?;
         let config: Value = serde_json::from_slice(&store.read_config(&config_digest)?)
             .map_err(|e| invalid(format!("image config: {e}")))?;
         let mut layers = Vec::new();
         for l in m["Layers"].as_array().into_iter().flatten() {
-            let (digest, size) = lookup(files, l.as_str().unwrap_or_default())?;
-            let media_type = media_type_of(&store.blob_path(&digest)?)?;
+            let (digest, size, sniffed) = lookup(files, l.as_str().unwrap_or_default())?;
+            let media_type = match sniffed {
+                Some(fmt) => format_media_type(fmt),
+                None => media_type_of(&store.blob_path(&digest)?)?,
+            };
             layers.push(Layer { digest, size, media_type: media_type.to_owned() });
         }
         store.check_diff_ids_with(&config, &layers, &|| false)?;
@@ -188,13 +193,13 @@ fn load_docker(store: &Store, files: &HashMap<String, (String, u64)>, manifest: 
 /// The digest and size of the blob a descriptor points to, checked against
 /// the bytes in the archive: validates the digest via [`crate::store::digest_hex`]
 /// and verifies the actual hash and declared size.
-fn descriptor_blob(files: &HashMap<String, (String, u64)>, descriptor: &Value) -> io::Result<(String, u64)> {
+fn descriptor_blob(files: &ArchiveFiles, descriptor: &Value) -> io::Result<(String, u64, Option<crate::diffid::LayerFormat>)> {
     let digest = descriptor["digest"].as_str().ok_or_else(|| invalid("OCI descriptor has no digest"))?;
     let hex = crate::store::digest_hex(digest).map_err(|e| invalid(e.to_string()))?;
     if !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(invalid(format!("invalid sha256 digest {digest:?}")));
     }
-    let (actual, size) = lookup(files, &format!("blobs/sha256/{hex}"))?;
+    let (actual, size, fmt) = lookup(files, &format!("blobs/sha256/{hex}"))?;
     if actual != digest {
         return Err(invalid(format!("OCI blob {digest} is damaged: its bytes hash to {actual}")));
     }
@@ -203,7 +208,7 @@ fn descriptor_blob(files: &HashMap<String, (String, u64)>, descriptor: &Value) -
     {
         return Err(invalid(format!("OCI blob {digest} is damaged: expected size {v}, got {size}")));
     }
-    Ok((actual, size))
+    Ok((actual, size, fmt))
 }
 
 /// The os/architecture an OCI image config says it runs on.
@@ -249,7 +254,7 @@ fn platform_matches(p: &Value, target: &Platform) -> bool {
 
 fn resolve_index(
     store: &Store,
-    files: &HashMap<String, (String, u64)>,
+    files: &ArchiveFiles,
     descriptors: &[Value],
     platforms: &[Platform],
     parent_tag: Option<&str>,
@@ -303,7 +308,7 @@ fn resolve_index(
 /// every architecture.
 fn oci_candidates(
     store: &Store,
-    files: &HashMap<String, (String, u64)>,
+    files: &ArchiveFiles,
     descriptor: &Value,
     platforms: &[Platform],
     parent_tag: Option<&str>,
@@ -318,7 +323,7 @@ fn oci_candidates(
     }
     *steps += 1;
     let tag = descriptor_tag(descriptor, parent_tag)?;
-    let (digest, _) = descriptor_blob(files, descriptor)?;
+    let (digest, _, _) = descriptor_blob(files, descriptor)?;
     let doc: Value = serde_json::from_slice(&store.read_config(&digest)?).map_err(|e| invalid(format!("OCI blob: {e}")))?;
     if let Some(manifests) = doc["manifests"].as_array() {
         return resolve_index(store, files, manifests, platforms, tag.as_deref(), depth + 1, steps);
@@ -338,7 +343,7 @@ fn oci_candidates(
 
 fn load_oci(
     store: &Store,
-    files: &HashMap<String, (String, u64)>,
+    files: &ArchiveFiles,
     index: &[u8],
     oci_layout: Option<&[u8]>,
     platforms: &[Platform],
@@ -367,9 +372,11 @@ fn load_oci(
         let config: Value = serde_json::from_slice(&store.read_config(&config_digest)?).map_err(|e| invalid(format!("image config: {e}")))?;
         let mut layers = Vec::new();
         for l in manifest["layers"].as_array().into_iter().flatten() {
-            let (digest, size) = descriptor_blob(files, l)?;
-            let blob_path = store.blob_path(&digest)?;
-            let sniffed = crate::diffid::sniff(&blob_path)?;
+            let (digest, size, pre_sniffed) = descriptor_blob(files, l)?;
+            let sniffed = match pre_sniffed {
+                Some(fmt) => fmt,
+                None => crate::diffid::sniff(&store.blob_path(&digest)?)?,
+            };
             if let Some(declared) = l["mediaType"].as_str().filter(|s| !s.is_empty()) {
                 if !declared.starts_with("application/vnd.") || declared.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
                     return Err(invalid(format!("invalid layer mediaType {declared:?}")));

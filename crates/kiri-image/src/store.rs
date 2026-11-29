@@ -380,6 +380,8 @@ impl Store {
             tmp,
             root: self.root.clone(),
             written: 0,
+            head: [0u8; 4],
+            head_len: 0,
         })
     }
 
@@ -812,11 +814,18 @@ pub struct Ingest {
     tmp: PathBuf,
     root: PathBuf,
     written: u64,
+    head: [u8; 4],
+    head_len: usize,
 }
 
 impl Write for Ingest {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.file.write(buf)?;
+        if self.head_len < 4 {
+            let take = (4 - self.head_len).min(n);
+            self.head[self.head_len..self.head_len + take].copy_from_slice(&buf[..take]);
+            self.head_len += take;
+        }
         self.hasher.update(&buf[..n]);
         self.written += n as u64;
         Ok(n)
@@ -850,19 +859,59 @@ impl Ingest {
     /// it is in place: a removal of the last image using a blob of the same
     /// digest cannot delete it between the rename and the writer recording
     /// an image that names it (`docker load`).
-    pub fn finish_pinned(mut self) -> io::Result<(String, u64, Pin)> {
+    pub fn finish_pinned(self) -> io::Result<(String, u64, Pin)> {
+        let (digest, size, pin, _) = self.finish_pinned_inner(true)?;
+        Ok((digest, size, pin))
+    }
+
+    /// Batched variant for [`crate::archive::load_platforms`]: flushes blob data
+    /// outside `BLOB_LOCK` with `sync_data` and relies on the subsequent
+    /// `Store::put_images` (`Durable::Now` = `F_FULLFSYNC` + `sync_dir`) as the
+    /// single hardware durability barrier for the whole archive. Also returns
+    /// the sniffed [`crate::diffid::LayerFormat`] from the streamed bytes.
+    pub(crate) fn finish_pinned_batched(self) -> io::Result<(String, u64, Pin, crate::diffid::LayerFormat)> {
+        self.finish_pinned_inner(false)
+    }
+
+    fn finish_pinned_inner(mut self, full_sync: bool) -> io::Result<(String, u64, Pin, crate::diffid::LayerFormat)> {
         let hex = hex(&std::mem::take(&mut self.hasher).finalize());
+        let digest = format!("sha256:{hex}");
         let dest = self.root.join("blobs/sha256").join(&hex);
-        let _one = BLOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let pin = Pin::take(dest.clone());
-        if blob_ready(&dest, self.written) {
-            let _ = fs::remove_file(&self.tmp);
-            return Ok((format!("sha256:{hex}"), self.written, pin));
+        let fmt = crate::diffid::LayerFormat::sniff(&self.head[..self.head_len]);
+        // Flush and sync outside BLOB_LOCK so concurrent pulls/loads never serialize on disk I/O.
+        let already_ready = blob_ready(&dest, self.written);
+        if !already_ready {
+            self.file.flush()?;
+            if full_sync {
+                self.file.get_ref().sync_all()?;
+            } else {
+                self.file.get_ref().sync_data()?;
+            }
         }
-        self.file.flush()?;
-        self.file.get_ref().sync_all()?;
-        fs::rename(&self.tmp, &dest)?;
-        Ok((format!("sha256:{hex}"), self.written, pin))
+        let published = {
+            let _one = BLOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let pin = Pin::take(dest.clone());
+            if blob_ready(&dest, self.written) {
+                let _ = fs::remove_file(&self.tmp);
+                (pin, false)
+            } else {
+                if already_ready {
+                    // File vanished between the unlocked pre-check and BLOB_LOCK.
+                    self.file.flush()?;
+                    if full_sync {
+                        self.file.get_ref().sync_all()?;
+                    } else {
+                        self.file.get_ref().sync_data()?;
+                    }
+                }
+                fs::rename(&self.tmp, &dest)?;
+                (pin, true)
+            }
+        };
+        if !full_sync && published.1 && fmt == crate::diffid::LayerFormat::Tar {
+            crate::diffid::record_verified_tar(&self.root, &hex, &dest, self.written, &digest);
+        }
+        Ok((digest, self.written, published.0, fmt))
     }
 }
 
