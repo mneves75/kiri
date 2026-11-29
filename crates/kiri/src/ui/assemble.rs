@@ -17,7 +17,8 @@
 //! them would add some 2 M units to every start, which is why the page
 //! carries only one.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
 
 const ICONS_JS: &str = include_str!("icons.js");
 /// The languages and the first start's language step, which both pages show.
@@ -34,6 +35,7 @@ struct PageTemplate {
     part1: String,
     part2: String,
     fixed_len: usize,
+    rendered: RwLock<HashMap<(String, &'static str), String>>,
 }
 
 impl PageTemplate {
@@ -50,19 +52,36 @@ impl PageTemplate {
             None => (rest.to_owned(), String::new()),
         };
         let fixed_len = part0.len() + part1.len() + part2.len();
-        Self { part0, part1, part2, fixed_len }
+        Self { part0, part1, part2, fixed_len, rendered: RwLock::new(HashMap::new()) }
     }
 
-    fn render(&self, lang: Option<&str>) -> String {
-        let boot = super::lang::boot_js(lang);
-        let strings = super::lang::strings_js_cached(super::lang::resolve(lang));
+    fn render_uncached(&self, boot: &str, strings: &str) -> String {
         let mut out = String::with_capacity(self.fixed_len + boot.len() + strings.len());
         out.push_str(&self.part0);
-        out.push_str(&boot);
+        out.push_str(boot);
         out.push_str(&self.part1);
         out.push_str(strings);
         out.push_str(&self.part2);
-        out
+        with_script_hashes(out)
+    }
+
+    fn render_cached(&self, lang: Option<&str>) -> String {
+        let boot = super::lang::boot_js(lang);
+        let resolved = super::lang::resolve(lang);
+        if let Ok(map) = self.rendered.read()
+            && let Some(hit) = map.get(&(boot.clone(), resolved))
+        {
+            return hit.clone();
+        }
+        let strings = super::lang::strings_js_cached(resolved);
+        let html = self.render_uncached(&boot, strings);
+        if let Ok(mut map) = self.rendered.write() {
+            if map.len() >= 48 {
+                map.clear();
+            }
+            map.insert((boot, resolved), html.clone());
+        }
+        html
     }
 }
 
@@ -75,7 +94,13 @@ pub fn page(index: &str, lang: Option<&str>) -> String {
     let (ptr, len, tpl) = CACHED.get_or_init(|| (key.0, key.1, PageTemplate::build(index)));
     // Hashed after the words are in: they live in a script, so its hash
     // changes with the language.
-    with_script_hashes(if (*ptr, *len) == key { tpl.render(lang) } else { PageTemplate::build(index).render(lang) })
+    if (*ptr, *len) == key {
+        tpl.render_cached(lang)
+    } else {
+        let boot = super::lang::boot_js(lang);
+        let strings = super::lang::strings_js_cached(super::lang::resolve(lang));
+        PageTemplate::build(index).render_uncached(&boot, strings)
+    }
 }
 
 /// Where the page's Content-Security-Policy (its `<meta>` in index.html)
@@ -102,8 +127,35 @@ fn with_script_hashes(page: String) -> String {
 /// with Windows line ends).
 fn script_hash(text: &str) -> String {
     use sha2::{Digest, Sha256};
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    format!("'sha256-{}'", base64(&Sha256::digest(text.as_bytes())))
+    let digest = if !text.as_bytes().contains(&b'\r') {
+        Sha256::digest(text.as_bytes())
+    } else {
+        let mut h = Sha256::new();
+        let bytes = text.as_bytes();
+        let mut start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\r' {
+                if i > start {
+                    h.update(&bytes[start..i]);
+                }
+                h.update(b"\n");
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                start = i;
+            } else {
+                i += 1;
+            }
+        }
+        if start < bytes.len() {
+            h.update(&bytes[start..]);
+        }
+        h.finalize()
+    };
+    format!("'sha256-{}'", base64(&digest))
 }
 
 fn base64(bytes: &[u8]) -> String {
