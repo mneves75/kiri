@@ -80,7 +80,9 @@ resolver an address of its own on `lo`) and puts the host back afterwards.
   each system and fails when one shows something another doesn't, unless
   `tests/ui/parity-allow.txt` gives the reason. A new line there needs a
   maintainer's OK. It also runs on every pull request; on Linux, point
-  `CHROME` at your Chrome or Chromium.
+  `CHROME` at your Chrome or Chromium. The tests run side by side, one Chrome
+  each (as many as the machine has cores); `UI_TEST_JOBS=1` runs them one at
+  a time.
 
 ## Speed is a feature
 

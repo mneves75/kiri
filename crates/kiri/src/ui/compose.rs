@@ -6153,6 +6153,22 @@ mod tests {
         assert_eq!(project_args(&p, None), ["compose", "--ansi", "never", "--project-directory", "/w", "-f", "/w/compose.yaml"]);
     }
 
+    /// Runs `f` over `items` on a few threads. The cases that call the docker
+    /// CLI are independent, and one after another they take minutes.
+    fn par_each<T: Sync>(items: &[T], f: impl Fn(&T) + Sync) {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    while let Some(item) = items.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        f(item);
+                    }
+                });
+            }
+        });
+    }
+
     fn tdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("kiri-compose-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -6948,17 +6964,23 @@ mod tests {
             }
             drafts.push((format!("services:\n  x:\n    image: \"alpine:{v}\"\n    user: \"{v}\"\n"), "image"));
         }
-        let mut named = 0;
-        for (draft, why) in &drafts {
+        let named = std::sync::atomic::AtomicUsize::new(0);
+        let tokens: Vec<(String, String)> = st.iter().map(|s| (s.name.clone(), s.value.clone())).collect();
+        let numbered: Vec<(usize, &(String, &str))> = drafts.iter().enumerate().collect();
+        // Each draft in a folder of its own, with the same `.env`.
+        par_each(&numbered, |&(n, (draft, why))| {
+            let dd = tdir(&format!("stand-{n}"));
+            std::fs::write(dd.join(".env"), DOTENV).unwrap();
+            let file = dd.join("compose.yaml");
             std::fs::write(&file, draft).unwrap();
+            let p = Project { name: "stand".into(), dir: dd.to_string_lossy().into_owned(), files: vec![file.to_string_lossy().into_owned()], ..Project::default() };
             let hider = Hider::for_project(dcli, &p, None).keeping(declared(draft));
-            let vars: Vec<(String, String)> = st.iter().map(|s| (s.name.clone(), s.value.clone())).collect();
             match config(dcli, &p, Some(draft), &[]) {
                 Err(e) => {
-                    let shown = error_json(&e, draft, &vars, &hider).to_string();
+                    let shown = error_json(&e, draft, &tokens, &hider).to_string();
                     clean(&format!("{why} {draft}"), &shown);
                     assert!(!shown.contains("kirisec"), "{shown}");
-                    named += usize::from(shown.contains("${"));
+                    named.fetch_add(usize::from(shown.contains("${")), std::sync::atomic::Ordering::Relaxed);
                 }
                 Ok(m) => {
                     let mut v = json!([service_view("x", &m["services"]["x"]), plan_json(&plan(&json!({}), &m)), unchecked_note(&m)]);
@@ -6967,8 +6989,12 @@ mod tests {
                     assert!(!v.to_string().contains("kirisec"), "{v}");
                 }
             }
-        }
+            let _ = std::fs::remove_dir_all(&dd);
+        });
+        let named = named.into_inner();
         assert!(named > drafts.len() / 3, "{named} of {}", drafts.len());
+        // The project's own file as the loop above used to leave it.
+        std::fs::write(&file, &drafts.last().unwrap().0).unwrap();
         // Each says which variable is wrong.
         let says = |draft: &str| {
             let e = config(dcli, &p, Some(draft), &[]).unwrap_err();
@@ -8361,21 +8387,21 @@ mod tests {
     fn a_secret_with_a_default_or_required_marker_always_stands_in() {
         let forms = include_forms();
         assert_eq!(forms.len(), 11);
-        for (form, top) in &forms {
-            for (kind, r) in [("default", "${DB_PASSWORD:-dflt}"), ("dash", "${DB_PASSWORD-dflt}"), ("required", "${DB_PASSWORD:?need}"), ("req2", "${DB_PASSWORD?need}"), ("bare", "${DB_PASSWORD}")] {
-                let tag = format!("mk-{form}-{kind}");
-                let (shown, real) = inc_window(&tag, top, &|d: &Path| {
-                    std::fs::create_dir_all(d.join("sub")).unwrap();
-                    let env = if form.starts_with("envfile") || *form == "json" { "sub/secrets.env" } else { "sub/.env" };
-                    std::fs::write(d.join(env), format!("DB_PASSWORD={INC_PW}\n")).unwrap();
-                    std::fs::write(d.join("sub/compose.yaml"), format!("services:\n  db:\n    image: \"postgres:{r}\"\n    volumes: [\"./data/{r}:/var/lib/x\"]\n")).unwrap();
-                });
-                assert!(real, "{tag}: Compose itself refuses the fixture");
-                no_inc_secret(&tag, &shown, &[INC_PW]);
-                // Never its default either: the variable as `${NAME}`.
-                assert!(!shown.contains("dflt"), "{tag}: {shown}");
-            }
-        }
+        let kinds = [("default", "${DB_PASSWORD:-dflt}"), ("dash", "${DB_PASSWORD-dflt}"), ("required", "${DB_PASSWORD:?need}"), ("req2", "${DB_PASSWORD?need}"), ("bare", "${DB_PASSWORD}")];
+        let cases: Vec<(&str, &str, &str, &str)> = forms.iter().flat_map(|(form, top)| kinds.iter().map(move |(kind, r)| (*form, top.as_str(), *kind, *r))).collect();
+        par_each(&cases, |&(form, top, kind, r)| {
+            let tag = format!("mk-{form}-{kind}");
+            let (shown, real) = inc_window(&tag, top, &|d: &Path| {
+                std::fs::create_dir_all(d.join("sub")).unwrap();
+                let env = if form.starts_with("envfile") || form == "json" { "sub/secrets.env" } else { "sub/.env" };
+                std::fs::write(d.join(env), format!("DB_PASSWORD={INC_PW}\n")).unwrap();
+                std::fs::write(d.join("sub/compose.yaml"), format!("services:\n  db:\n    image: \"postgres:{r}\"\n    volumes: [\"./data/{r}:/var/lib/x\"]\n")).unwrap();
+            });
+            assert!(real, "{tag}: Compose itself refuses the fixture");
+            no_inc_secret(&tag, &shown, &[INC_PW]);
+            // Never its default either: the variable as `${NAME}`.
+            assert!(!shown.contains("dflt"), "{tag}: {shown}");
+        });
     }
 
     #[test]

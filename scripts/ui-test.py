@@ -11,7 +11,7 @@ crates/kiri-win/src/setup.html, instead of the main window).
 
     python3 scripts/ui-test.py [tests/ui/switch.js ...]
 """
-import base64, hashlib, html, json, os, re, subprocess, sys, tempfile
+import base64, concurrent.futures, functools, hashlib, html, json, os, re, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHROME = os.environ.get("CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
@@ -32,6 +32,7 @@ CATCH = ('<script>window.onerror = (m, u, l) => { const s = `FAIL page error: ${
          ' r.textContent += "\\n" + s; if (window.parent !== window) parent.postMessage(r.textContent, "*"); });</script>')
 
 
+@functools.cache
 def strings():
     """lang/*.json packed as lang.rs packs them: the English keys once, each language its words in that order."""
     d = os.path.join(UI, "lang")
@@ -44,6 +45,11 @@ def opening(pick, packed):
     """What assemble.rs splices in for `pick` on an en-US system: the keys and
     the one language the page opens in (a file's tag, or English)."""
     return {"en": packed["en"], **({pick: packed[pick]} if pick in packed and pick != "en" else {})}
+
+
+@functools.cache
+def host_js():
+    return host(strings())
 
 
 def host(packed):
@@ -94,7 +100,7 @@ def setup_page(test):
                'window.webkit = { messageHandlers: { kiri: { postMessage: (m) => { const o = JSON.parse(m); sent.push({ type: o.cmd, ...o }); } } } };\n')
     i = src.index("<script>")
     src = src[:i] + CATCH + src[i:]
-    return src[: src.rindex("</body>")] + f"<script>{REPORT}\n{fixture}\n{host(packed)}\n{open(test).read()}</script></body></html>"
+    return src[: src.rindex("</body>")] + f"<script>{REPORT}\n{fixture}\n{host_js()}\n{open(test).read()}</script></body></html>"
 
 
 def lines(t):
@@ -489,6 +495,7 @@ def strip(index):
     return compact_page(no_indent(no_comment_lines(no_css_comments(index))))
 
 
+@functools.cache
 def xterm_loader():
     """The host's half of loadxterm: xterm.css as a <style>, then xterm.js and its
     add-ons, run from this (hashed) test script as the host's eval would run them."""
@@ -506,6 +513,7 @@ def xterm_loader():
     )
 
 
+@functools.cache
 def panels_loader():
     """The host's half of loadpanels: panels.js run from this (hashed) test script
     as the host's eval would run it, then kiriPanelsReady. A new inline <script>
@@ -521,18 +529,24 @@ def panels_loader():
     )
 
 
+@functools.cache
+def base_index():
+    """index.html stripped, with the icons and the language step spliced in: the same for every test."""
+    return (strip(open(os.path.join(UI, "index.html")).read()).replace("/*ICONS*/", compact_js(open(os.path.join(UI, "icons.js")).read()), 1)
+            .replace("/*LANGSTEP*/", compact_js(open(os.path.join(UI, "langstep.js")).read()), 1))
+
+
 def page(test, os_name=None):
     # As assemble.rs builds it: the icons spliced in, and the words for the
     # language it opens in; xterm loads lazily via loadxterm, non-boot panels via loadpanels, and other languages via langwords.
     packed, pick = strings(), lang_of(test)
-    index = (strip(open(os.path.join(UI, "index.html")).read()).replace("/*ICONS*/", compact_js(open(os.path.join(UI, "icons.js")).read()), 1)
-             .replace("/*LANGSTEP*/", compact_js(open(os.path.join(UI, "langstep.js")).read()), 1)
+    index = (base_index()
              .replace("/*LANG*/", f"window.KIRI_LANG = {json.dumps({'os': ['en-US'], 'pick': pick})};", 1)
              .replace("/*STRINGS*/{}", json.dumps(opening(pick, packed), ensure_ascii=False), 1))
     if os_name and os_name != "macos":
         index = index.replace("<head>", f'<head><script>window.KIRI_OS = "{os_name}";</script>', 1)
     fixture = open(os.path.join(ROOT, "tests/ui/fixture.js")).read()
-    return script_hashes(index[: index.rindex("</body>")] + CATCH + f"<script>{REPORT}\n{fixture}\n{host(packed)}\n{xterm_loader()}\n{panels_loader()}\n{open(test).read()}</script></body></html>")
+    return script_hashes(index[: index.rindex("</body>")] + CATCH + f"<script>{REPORT}\n{fixture}\n{host_js()}\n{xterm_loader()}\n{panels_loader()}\n{open(test).read()}</script></body></html>")
 
 
 def script_hashes(doc):
@@ -569,10 +583,13 @@ def run(test, os_name=None):
             fr.write(f'<!doctype html><body style="margin:0"><iframe src="file://{f.name}" style="border:0;display:block;width:{w}px;height:{h}px"></iframe>'
                      '<script>addEventListener("message", (e) => { const p = document.createElement("pre"); p.id = "results"; p.textContent = e.data; document.body.append(p); });</script></body>')
         load = fr.name
+    # A profile of its own, so Chromes running side by side don't share one.
+    profile = tempfile.mkdtemp(prefix="kiri-ui-test-")
     try:
-        dom = subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--virtual-time-budget=3000", "--window-size=1400,1000", "--dump-dom", f"file://{load}"],
+        dom = subprocess.run([CHROME, "--headless=new", "--disable-gpu", f"--user-data-dir={profile}", "--virtual-time-budget=3000", "--window-size=1400,1000", "--dump-dom", f"file://{load}"],
                              capture_output=True, text=True, timeout=120).stdout
     finally:
+        shutil.rmtree(profile, ignore_errors=True)
         os.unlink(f.name)
         if load != f.name: os.unlink(load)
     found = re.findall(r'<pre id="results">(.*?)</pre>', dom, re.S)
@@ -612,12 +629,15 @@ def main():
         sys.stdout.buffer.write(strip(sys.stdin.buffer.read().decode("utf-8")).encode("utf-8"))
         return
     tests = sys.argv[1:] or sorted(os.path.join(ROOT, "tests/ui", f) for f in os.listdir(os.path.join(ROOT, "tests/ui")) if f.endswith(".js") and f != "fixture.js")
+    # Each test is its own Chrome, so they run side by side; the report keeps their order.
+    jobs = int(os.environ.get("UI_TEST_JOBS") or os.cpu_count() or 4)
     failed = 0
-    for test in tests:
-        print(os.path.relpath(test, ROOT))
-        for line in run(test):
-            print("  " + line)
-            failed += line.startswith("FAIL")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        for test, results in zip(tests, pool.map(run, tests)):
+            print(os.path.relpath(test, ROOT))
+            for line in results:
+                print("  " + line)
+                failed += line.startswith("FAIL")
     sys.exit(1 if failed else 0)
 
 
