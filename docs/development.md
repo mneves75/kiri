@@ -135,6 +135,7 @@ kiri UI ────┘
 | `tests/linux-host.sh` | the Linux host build, driven in a privileged container |
 | `tests/apparmor-probes.sh` | AppArmor on a Linux host: the same probes on Kiri and on Docker Engine, side by side |
 | `tests/finder-mount.sh` | the Mac's Finder mount at `~/Kiri`: covers only an empty folder or its own old mount, never your files or another mount |
+| `tests/tla` | TLA+ models of the `/containers/json` and `/images/json` response caches; `TLA2TOOLS=<tla2tools.jar> tests/tla/check.sh` checks them and refutes the known wrong keys |
 | `contrib/` | systemd unit, WSL2 and Windows install scripts |
 | `installer/windows` | the Windows MSI (WiX 5): `kiri.wxs`, licence, dialog bitmaps |
 | `packaging/` | Linux `.deb` and `.rpm` (`kiri` with the docker CLI, `kiri-lite` engine only), the Homebrew plan |
