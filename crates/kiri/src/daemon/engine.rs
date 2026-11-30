@@ -1846,6 +1846,11 @@ pub struct Engine {
     /// Serialises sending layers, so two creates of a new image don't send
     /// the same layers twice.
     layers: Mutex<()>,
+    /// Held while a container is frozen or thawed, and while an exec's
+    /// process is made: the guest refuses an exec into a frozen cgroup, so
+    /// a pause must not land between the exec's look at `paused` and its
+    /// process existing.
+    freezing: Mutex<()>,
     records: PathBuf,
     /// Serialises writes of `containers.json`. Taken before the engine's
     /// state lock, never while holding it.
@@ -2100,6 +2105,7 @@ impl Engine {
             changed_seq: Mutex::new(0),
             changed: Condvar::new(),
             layers: Mutex::new(()),
+            freezing: Mutex::new(()),
             records,
             saving: Mutex::new(()),
             records_damage: Mutex::new(Damage::default()),
@@ -5905,6 +5911,7 @@ impl Engine {
         // forever, and stop, kill and rm behind it. So pause and unpause
         // wait for the start, as exec and copy do.
         let id = self.resolve_after_start(key)?;
+        let freezing = self.freezing.lock().unwrap_or_else(|e| e.into_inner());
         {
             let st = self.lock();
             let c = st.containers.get(&id).ok_or_else(|| gone(&id))?;
@@ -5919,6 +5926,7 @@ impl Engine {
         if let Some(c) = self.lock().containers.get_mut(&id) {
             c.paused = paused;
         }
+        drop(freezing);
         // Docker probes only running, unpaused containers.
         if paused {
             if let Some(h) = self.lock().health.get_mut(&id) {
@@ -6281,10 +6289,12 @@ impl Engine {
     fn thaw_for_signal(&self, id: &str) {
         if self.is_paused(id) {
             if let Some(vm) = self.awake() {
+                let freezing = self.freezing.lock().unwrap_or_else(|e| e.into_inner());
                 if vm.freeze(id, false).is_ok() {
                     if let Some(c) = self.lock().containers.get_mut(id) {
                         c.paused = false;
                     }
+                    drop(freezing);
                     self.health_resume(id);
                 }
             }
@@ -6676,6 +6686,7 @@ impl Engine {
         flags |= exec_security.0;
         let console = config.console_size;
         self.wait_for_start(&container_id);
+        let freezing = self.freezing.lock().unwrap_or_else(|e| e.into_inner());
         let conflict = {
             let st = self.lock();
             match st.containers.get(&container_id) {
@@ -6696,6 +6707,7 @@ impl Engine {
             return Err(Error::Conflict(msg));
         }
         let started = self.vm()?.exec(&container_id, exec_id, &config.argv, &env, &config.cwd, &config.user, flags, exec_security.1, &exec_security.2);
+        drop(freezing);
         if let Ok(pid) = started {
             if let Some(x) = self.lock().execs.get_mut(exec_id).filter(|x| x.exit_code.is_none()) {
                 x.pid = pid;
@@ -11446,6 +11458,24 @@ mod exit_forwards_tests {
         }
         assert_eq!(engine.boot_attempts.load(Ordering::SeqCst), attempts_before, "paused exec_start must not touch VM");
         assert!(engine.with_exec(&exec_id, |e| !e.running && e.exit_code.is_none()).unwrap());
+
+        // A pause under way: the guest may already be frozen while `paused`
+        // still reads false. The exec waits for it, then sees the pause.
+        engine.lock().containers.get_mut(&id).unwrap().paused = false;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let freezing = engine.freezing.lock().unwrap();
+            s.spawn(|| tx.send(engine.exec_start(&exec_id).map(|_| ())).unwrap());
+            assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "the exec waits while a freeze is sent");
+            assert_eq!(engine.boot_attempts.load(Ordering::SeqCst), attempts_before, "nor does it reach the VM meanwhile");
+            engine.lock().containers.get_mut(&id).unwrap().paused = true;
+            drop(freezing);
+            match rx.recv_timeout(Duration::from_secs(5)).expect("the exec goes on once the freeze is done") {
+                Err(Error::Conflict(msg)) => assert!(msg.contains("is paused, unpause the container before exec"), "{msg}"),
+                other => panic!("expected Conflict after the pause, got {other:?}"),
+            }
+        });
+        assert_eq!(engine.boot_attempts.load(Ordering::SeqCst), attempts_before);
 
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);

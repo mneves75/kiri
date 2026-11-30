@@ -319,7 +319,10 @@ limits() {
   eq an-exec-starts-holding-only-its-own-descriptors "0" '$D run -d --name edge-ptrace --cap-add SYS_PTRACE alpine:3.21 sh -c "while :; do for p in /proc/[0-9]*; do [ \$p = /proc/\$\$ ] || { [ -S \$p/fd/3 ] && echo \$p >> /tmp/leak; }; done; done" >/dev/null; for i in $(seq 1 40); do $D exec edge-ptrace true; done; $D exec edge-ptrace sh -c "sort -u /tmp/leak 2>/dev/null | wc -l"'
   # So does a container started in another's PID namespace (no socket at all).
   eq a-joined-start-holds-only-its-own-descriptors "0" '$D run -d --name edge-ptrace-join --cap-add SYS_PTRACE alpine:3.21 sh -c "while :; do for p in /proc/[0-9]*; do [ \$p = /proc/\$\$ ] || for f in \$p/fd/*; do [ -S \$f ] && echo \$p >> /tmp/leak; done; done; done" >/dev/null; for i in $(seq 1 20); do $D run --rm --pid container:edge-ptrace-join alpine:3.21 true; done; $D exec edge-ptrace-join sh -c "sort -u /tmp/leak 2>/dev/null | wc -l"'
-  $D rm -f edge-bystander edge-oom edge-ptrace edge-ptrace-join >/dev/null 2>&1
+  # A pause sent with an exec: the exec runs (thawed with the container) or
+  # is refused as paused, never a server error.
+  eq a-pause-racing-an-exec-is-no-server-error "0" '$D run -d --name edge-pxrace alpine:3.21 sleep 600 >/dev/null; n=0; for i in $(seq 1 15); do $D exec edge-pxrace true >"$T/pxrace" 2>&1 & e=$!; $D pause edge-pxrace >/dev/null 2>&1; sleep 0.2; $D unpause edge-pxrace >/dev/null 2>&1; wait $e; grep -q "received 5" "$T/pxrace" && n=$((n + 1)); done; echo $n'
+  $D rm -f edge-bystander edge-oom edge-ptrace edge-ptrace-join edge-pxrace >/dev/null 2>&1
 }
 
 crash() {

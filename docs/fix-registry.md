@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### no issue Containers: a `docker pause` sent with a `docker exec` no longer fails the exec with a server error (unreleased)
+- Fixes: no issue (the guest refuses an exec into a frozen cgroup; a pause could freeze the container after the engine looked at its paused state and before the exec's process existed, so the exec failed with `unable to upgrade to tcp, received 500`; freezing, thawing and making an exec's process now take turns, so the exec either runs, thawed with the container, or is refused as paused)
+- Caused: none known
+- Caused by: the exec set-up rework below (unreleased)
+- Check: `a-pause-racing-an-exec-is-no-server-error`, `start-stall-exec`, `crates/kiri/src/daemon/engine.rs`
+
 ### no issue Containers: `docker run -i` with more than 256 KiB of stdin no longer hangs (unreleased)
 - Fixes: no issue (stdin sent before the container started was refused past 256 KiB, which ended the copy without closing the process's stdin, so `head -c 1000000 /dev/zero | docker run -i --rm alpine wc -c` waited forever; past that bound the copy now waits for the start, and the client's socket holds the rest back, as with Docker)
 - Caused: none known
@@ -21,7 +27,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### no issue Containers: `docker exec` and `run --pid container:` set a process up before it appears in its container (unreleased)
 - Fixes: no issue (an exec now joins the container's namespaces, closes the engine's descriptors and drops its privileges in a first child that stays outside the container, and only then creates the process that runs the program; a start that joins another container's PID namespace hands over the same way; `docker exec` into a paused container is refused at once, as Moby does; a container whose own seccomp profile denies `clone` can no longer be exec'd into)
-- Caused: none known
+- Caused: an exec racing a `docker pause` failed with a server error (found by `start-stall-exec`)
 - Caused by: -
 - Check: `an-exec-starts-holding-only-its-own-descriptors`, `a-joined-start-holds-only-its-own-descriptors`, `pid-container-sees`, `pid-container-pid1`, `crates/kiri-init/src/linux/container.rs`, `crates/kiri-init/src/linux/sys.rs`
 
