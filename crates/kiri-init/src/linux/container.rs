@@ -385,69 +385,69 @@ struct Teardown {
 
 /// Everything the child needs, prepared before clone so the child does as
 /// little as possible between clone and exec.
-struct Prepared {
-    argv: Vec<CString>,
-    envp: Vec<CString>,
-    path_dirs: Vec<Vec<u8>>,
-    hostname: Option<Vec<u8>>,
+pub(super) struct Prepared {
+    pub(super) argv: Vec<CString>,
+    pub(super) envp: Vec<CString>,
+    pub(super) path_dirs: Vec<Vec<u8>>,
+    pub(super) hostname: Option<Vec<u8>>,
     /// `--domainname`, set in the container's UTS namespace.
-    domainname: Option<Vec<u8>>,
+    pub(super) domainname: Option<Vec<u8>>,
     /// `--network container:<id>`: that container's network namespace, joined
     /// instead of a new one.
-    net_join: Option<fs::File>,
+    pub(super) net_join: Option<fs::File>,
     /// Generated /etc files to bind over the image's: (source, target relative to the root).
-    etc_files: Vec<(CString, CString)>,
-    mounts: Vec<Mount>,
+    pub(super) etc_files: Vec<(CString, CString)>,
+    pub(super) mounts: Vec<Mount>,
     /// For a bridged container: the child waits here until the agent has
     /// set up its network, so the program never starts without it.
-    net_ready: Option<OwnedFd>,
-    cwd: CString,
-    user: String,
-    net_none: bool,
-    tty: bool,
-    stdin: bool,
-    privileged: bool,
+    pub(super) net_ready: Option<OwnedFd>,
+    pub(super) cwd: CString,
+    pub(super) user: String,
+    pub(super) net_none: bool,
+    pub(super) tty: bool,
+    pub(super) stdin: bool,
+    pub(super) privileged: bool,
     /// Capabilities kept, one bit each.
-    caps: u64,
-    seccomp: bool,
+    pub(super) caps: u64,
+    pub(super) seccomp: bool,
     /// The program the daemon compiled from the container's own profile;
     /// empty for the built-in default.
-    profile: Vec<u8>,
-    no_new_privs: bool,
-    readonly_rootfs: bool,
+    pub(super) profile: Vec<u8>,
+    pub(super) no_new_privs: bool,
+    pub(super) readonly_rootfs: bool,
     /// The root is remounted `nodev`: the device filter could not be
     /// attached, so a device node an image's layers bring must not open.
-    nodev_root: bool,
-    shm_size: u64,
+    pub(super) nodev_root: bool,
+    pub(super) shm_size: u64,
     /// `--init`: PID 1 supervises the program instead of being it.
-    init: bool,
+    pub(super) init: bool,
     /// `--cgroupns host`: no cgroup namespace of its own.
-    cgroupns_host: bool,
+    pub(super) cgroupns_host: bool,
     /// Timer slack in nanoseconds for the container's PID 1 (`timerslack_ns`).
-    timer_slack_ns: Option<u64>,
+    pub(super) timer_slack_ns: Option<u64>,
     /// Ulimits, groups and device nodes from the `opts` lines.
-    host: HostApplied,
+    pub(super) host: HostApplied,
     /// The child's end of the pipe that says its root is in place (mounts
     /// made, `pivot_root` done), so a start is not reported before an exec
     /// can join its mount namespace (#311).
-    root_ready: Option<OwnedFd>,
+    pub(super) root_ready: Option<OwnedFd>,
     /// The child's end of the pipe that says it has been moved into its
     /// cgroup. Only a start that fell back to clone(2) waits on it.
-    cgroup_ready: Option<OwnedFd>,
+    pub(super) cgroup_ready: Option<OwnedFd>,
     /// When `run_flags::HOLD_EXEC` is set, the child waits here (after TTY and
     /// root setup, before seccomp and exec) until `Msg::StartExec` releases it.
-    exec_ready: Option<OwnedFd>,
+    pub(super) exec_ready: Option<OwnedFd>,
 }
 
 /// The parts of [`super::hostopts::HostOpts`] the child applies itself.
 #[derive(Default)]
-struct HostApplied {
-    rlimits: Vec<(u32, u64, u64)>,
-    groups: Vec<String>,
-    nodes: Vec<super::hostopts::Node>,
-    masked: Option<Vec<CString>>,
-    readonly: Option<Vec<CString>>,
-    apparmor: Option<String>,
+pub(super) struct HostApplied {
+    pub(super) rlimits: Vec<(u32, u64, u64)>,
+    pub(super) groups: Vec<String>,
+    pub(super) nodes: Vec<super::hostopts::Node>,
+    pub(super) masked: Option<Vec<CString>>,
+    pub(super) readonly: Option<Vec<CString>>,
+    pub(super) apparmor: Option<String>,
 }
 
 /// Docker's default capability set as a mask.
@@ -456,7 +456,7 @@ fn default_caps() -> u64 {
 }
 
 /// The child's ends of its standard streams.
-enum ChildStdio {
+pub(super) enum ChildStdio {
     /// The child makes a pty inside its own /dev and sends the master back.
     Tty { sock: OwnedFd },
     Pipes { stdin: Option<OwnedFd>, stdout: OwnedFd, stderr: OwnedFd },
@@ -802,10 +802,25 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     let keep = child_fds(&prepared, &child_io);
     let close_first = sys::close_ranges(&keep);
     // `--pid container:`: a first child, in the agent's PID namespace and
-    // the container's cgroup, joins the other container's PID namespace and
-    // clones the container into it (see `join_pid_child`), so the new
-    // container appears there holding only its own descriptors.
+    // the container's cgroup, replaces its image with a fresh `kiri-init`
+    // stage (so no agent memory enters the target PID namespace), then joins
+    // the other container's PID namespace and clones the container into it.
     let pid_report = pid_join.as_ref().map(|_| sys::pipe()).transpose().map_err(cleanup)?;
+    #[cfg(not(test))]
+    let join_stage = match (&pid_join, &pid_report) {
+        (Some(ns), Some((_, w))) => {
+            let self_exe = super::stage::self_exe().map_err(cleanup)?;
+            let stage_fd = super::stage::pack_join_pid(&prepared, &rootfs_c, &child_io, flags & !CLONE_INTO_CGROUP, ns, w).map_err(cleanup)?;
+            let mut stage_keep = keep.clone();
+            stage_keep.extend([ns.as_raw_fd(), w.as_raw_fd()]);
+            let mut all_keep = stage_keep.clone();
+            all_keep.extend([stage_fd.as_raw_fd(), self_exe]);
+            let close_before_exec = sys::close_ranges(&all_keep);
+            Some((self_exe, stage_fd, stage_keep, close_before_exec))
+        }
+        _ => None,
+    };
+    #[cfg(test)]
     let join_close = pid_join.as_ref().zip(pid_report.as_ref()).map(|(ns, (_, w))| {
         let mut k = keep.clone();
         k.extend([ns.as_raw_fd(), w.as_raw_fd()]);
@@ -817,15 +832,27 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     if let Ok(c) = &cloned
         && c.pid == 0
     {
-        let start = |fallback: bool| -> ! { container_child(&prepared, &rootfs_c, &child_io, &close_first, fallback) };
-        match (&pid_join, &pid_report, &join_close) {
-            (Some(ns), Some((_, w)), Some(close)) => {
-                let h = Handoff { pid_ns: ns, pid_w: w, close_first: close };
-                join_pid_child(&h, flags & !CLONE_INTO_CGROUP, report_fd(&child_io), start)
-            }
-            _ => start(!c.into_cgroup),
+        #[cfg(not(test))]
+        if let Some((self_exe, stage_fd, stage_keep, close_before_exec)) = &join_stage {
+            super::stage::reexec(*self_exe, stage_fd.as_raw_fd(), stage_keep, close_before_exec, !c.into_cgroup, report_fd(&child_io));
         }
+        let start = |wait_cgroup: bool, need_cgroupns: bool| -> ! {
+            container_child(&prepared, &rootfs_c, &child_io, &close_first, wait_cgroup, need_cgroupns)
+        };
+        #[cfg(test)]
+        if let (Some(ns), Some((_, w)), Some(close)) = (&pid_join, &pid_report, &join_close) {
+            let outer_fallback = !c.into_cgroup;
+            let inner_flags = if outer_fallback {
+                flags & !(CLONE_INTO_CGROUP | libc::CLONE_NEWCGROUP as u64)
+            } else {
+                flags & !CLONE_INTO_CGROUP
+            };
+            join_pid_child(ns, w, close, inner_flags, outer_fallback, report_fd(&child_io), start);
+        }
+        start(!c.into_cgroup, !c.into_cgroup);
     }
+    #[cfg(not(test))]
+    drop(join_stage);
     let cloned = cloned.map_err(cleanup)?;
     let mut pid = cloned.pid;
     if let (Some(ns), Some((r, w))) = (&pid_join, pid_report) {
@@ -1282,14 +1309,25 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile
         ..Default::default()
     };
 
-    // The first child sets the exec up outside the container's PID
-    // namespace and hands it over on `pid_w` (see `exec_child`). Worked out
-    // here, so the children allocate nothing for it.
+    // The first child replaces its image with a fresh `kiri-init` stage outside
+    // the container's PID namespace (so no agent memory enters the container),
+    // sets the exec up, and hands it over on `pid_w` (see `exec_child`).
     let (pid_r, pid_w) = sys::pipe()?;
     let mut keep = child_fds(&prepared, &child_io);
     keep.extend([target_pid_ns.as_raw_fd(), pid_w.as_raw_fd()]);
+    #[cfg(not(test))]
+    let exec_stage = {
+        let self_exe = super::stage::self_exe()?;
+        let stage_fd = super::stage::pack_exec(&prepared, &namespaces, &child_io, &target_pid_ns, &pid_w)?;
+        let mut stage_keep = keep.clone();
+        stage_keep.extend(namespaces.iter().map(|(fd, _)| fd.as_raw_fd()));
+        let mut all_keep = stage_keep.clone();
+        all_keep.extend([stage_fd.as_raw_fd(), self_exe]);
+        let close_before_exec = sys::close_ranges(&all_keep);
+        (self_exe, stage_fd, stage_keep, close_before_exec)
+    };
+    #[cfg(test)]
     let close_first = sys::close_ranges(&keep);
-    let handoff = Handoff { pid_ns: &target_pid_ns, pid_w: &pid_w, close_first: &close_first };
     // SAFETY: the agent is single-threaded, as clone3 without CLONE_VM needs.
     let mut cloned = unsafe { sys::clone3(&args) };
     // A container that manages its own cgroups (Docker in Docker, BuildKit)
@@ -1311,8 +1349,16 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile
     if let Ok(c) = &cloned
         && c.pid == 0
     {
-        exec_child(&prepared, &namespaces, &child_io, !c.into_cgroup, &handoff);
+        #[cfg(not(test))]
+        {
+            let (self_exe, stage_fd, stage_keep, close_before_exec) = &exec_stage;
+            super::stage::reexec(*self_exe, stage_fd.as_raw_fd(), stage_keep, close_before_exec, !c.into_cgroup, report_fd(&child_io));
+        }
+        #[cfg(test)]
+        exec_child(&prepared, &namespaces, &child_io, !c.into_cgroup, &target_pid_ns, &pid_w, &close_first);
     }
+    #[cfg(not(test))]
+    drop(exec_stage);
     drop(prepared.cgroup_ready.take());
     drop(pid_w);
     let child = cloned?;
@@ -1958,23 +2004,23 @@ pub(super) fn use_embedded_dns(id: &str, is_kiri: impl Fn([u8; 4]) -> bool) -> i
 /// One mount, resolved before clone.
 pub(super) struct Mount {
     /// A guest path, or None for a tmpfs.
-    source: Option<CString>,
+    pub(super) source: Option<CString>,
     /// Relative to the container root (the child mounts before pivot_root).
-    target: CString,
-    ro: bool,
-    dir: bool,
+    pub(super) target: CString,
+    pub(super) ro: bool,
+    pub(super) dir: bool,
     /// Fill an empty volume from the image's files at the target, as
     /// Docker does the first time a volume is used.
-    copy_up: bool,
+    pub(super) copy_up: bool,
     /// tmpfs options (`size=64m,mode=1777`).
-    tmpfs_opts: Option<CString>,
+    pub(super) tmpfs_opts: Option<CString>,
     /// tmpfs mount flags (`noexec`, `nosuid`, `nodev`, `ro`).
-    tmpfs_flags: libc::c_ulong,
+    pub(super) tmpfs_flags: libc::c_ulong,
     /// Loopback ext4 volume mount acquired for this container (released on stop).
-    loop_mount: Option<String>,
+    pub(super) loop_mount: Option<String>,
     /// The bind source, held (O_PATH) from the moment it passed the check
     /// to the mount: a path looked up again could be a symlink by then.
-    pinned: Option<OwnedFd>,
+    pub(super) pinned: Option<OwnedFd>,
 }
 
 impl Mount {
@@ -2108,7 +2154,7 @@ fn reopen_pinned(path: &CStr, pin: &OwnedFd) -> io::Result<OwnedFd> {
 /// what the descriptor itself names. The mount takes only that object
 /// (`reopen_pinned`), so a path component swapped for a symlink after the
 /// check moves nothing.
-fn pin_mount_source(raw: &str) -> io::Result<OwnedFd> {
+pub(super) fn pin_mount_source(raw: &str) -> io::Result<OwnedFd> {
     pin_mount_source_for(raw, !super::transport::is_host_process(), Path::new("/"))
 }
 
@@ -3021,7 +3067,7 @@ fn make_marker(root: BorrowedFd<'_>, readonly_rootfs: bool) -> io::Result<()> {
 
 /// Where the child reports a failure before it has execed: the stderr pipe,
 /// or the pty socket (the agent reads text there instead of a descriptor).
-fn report_fd(io: &ChildStdio) -> RawFd {
+pub(super) fn report_fd(io: &ChildStdio) -> RawFd {
     match io {
         ChildStdio::Tty { sock } => sock.as_raw_fd(),
         ChildStdio::Pipes { stderr, .. } => stderr.as_raw_fd(),
@@ -3037,7 +3083,7 @@ fn report_fd(io: &ChildStdio) -> RawFd {
 /// tree, its terminal). Standard input, output and error (0, 1, 2) always
 /// stay. Every field of `Prepared` is named, so a descriptor added to it
 /// is not closed by mistake: the compiler asks about it here.
-fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
+pub(super) fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
     let Prepared {
         argv: _,
         envp: _,
@@ -3089,9 +3135,10 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
 
 /// Runs in the cloned child: PID 1 of the container, in its own namespaces
 /// and cgroup. Never returns: it execs or exits 127 with a message.
-/// `fallback`: clone3 was blocked, so clone(2) made this child: it is not
-/// in its cgroup yet and has no cgroup namespace of its own.
-fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio, close_first: &[(libc::c_uint, libc::c_uint)], fallback: bool) -> ! {
+/// `wait_cgroup`: the agent could not place the child at clone time and must
+/// move it before it proceeds. `need_cgroupns`: the child still needs to
+/// unshare its own cgroup namespace once placed.
+pub(super) fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio, close_first: &[(libc::c_uint, libc::c_uint)], wait_cgroup: bool, need_cgroupns: bool) -> ! {
     // First of all: the clone gave this child a copy of every descriptor
     // the agent had open, and filling a new volume can take seconds while
     // the agent goes on. Held here, a network's DNS socket keeps its
@@ -3106,20 +3153,19 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio, close_first: &[
     let err = report_fd(io);
     let fail = |what: &str, e: io::Error| -> ! { child_fail(err, what, e) };
 
-    if fallback {
-        // The agent moves us into the container's cgroup, then unshares a
-        // cgroup namespace rooted there, as clone3 with CLONE_INTO_CGROUP
-        // would have done before we ran anything.
-        if let Some(ready) = &p.cgroup_ready {
-            let mut b = [0u8; 1];
-            // SAFETY: reading one byte into a local buffer from a pipe we own.
-            if unsafe { libc::read(ready.as_raw_fd(), b.as_mut_ptr().cast(), 1) } != 1 {
-                fail("cgroup", io::Error::other("the agent could not move this container into its cgroup"));
-            }
+    if wait_cgroup
+        && let Some(ready) = &p.cgroup_ready
+    {
+        // The agent moves us into the container's cgroup before we run
+        // anything or unshare a cgroup namespace rooted there.
+        let mut b = [0u8; 1];
+        // SAFETY: reading one byte into a local buffer from a pipe we own.
+        if unsafe { libc::read(ready.as_raw_fd(), b.as_mut_ptr().cast(), 1) } != 1 {
+            fail("cgroup", io::Error::other("the agent could not move this container into its cgroup"));
         }
-        if !p.cgroupns_host {
-            sys::unshare(libc::CLONE_NEWCGROUP).unwrap_or_else(|e| fail("cgroup namespace", e));
-        }
+    }
+    if need_cgroupns && !p.cgroupns_host {
+        sys::unshare(libc::CLONE_NEWCGROUP).unwrap_or_else(|e| fail("cgroup namespace", e));
     }
 
     // Mount events must not leak back into the agent's namespace.
@@ -3216,16 +3262,6 @@ fn container_child(p: &Prepared, rootfs: &CStr, io: &ChildStdio, close_first: &[
         }
     }
     finish_child(p, io, true)
-}
-
-/// What the first child of an exec, or of a start with `--pid container:`,
-/// needs to hand the process over (see `exec` and `spawn`): the PID
-/// namespace to clone it into, the pipe it reports its pid on, and the
-/// descriptors it closes first.
-struct Handoff<'a> {
-    pid_ns: &'a fs::File,
-    pid_w: &'a OwnedFd,
-    close_first: &'a [(libc::c_uint, libc::c_uint)],
 }
 
 /// The longest a first child may take to clone the process it hands over:
@@ -3337,7 +3373,15 @@ fn take_handoff(first: libc::pid_t, pid_r: &OwnedFd, pid_ns: &fs::File, wait: st
 /// its own descriptors and privileges, in the container's root.
 /// `fallback`: clone3 was blocked, so it waits until the agent has moved it
 /// into the container's cgroup.
-fn exec_child(p: &Prepared, namespaces: &[(fs::File, libc::c_int)], io: &ChildStdio, fallback: bool, h: &Handoff<'_>) -> ! {
+pub(super) fn exec_child(
+    p: &Prepared,
+    namespaces: &[(fs::File, libc::c_int)],
+    io: &ChildStdio,
+    fallback: bool,
+    pid_ns: &fs::File,
+    pid_w: &OwnedFd,
+    close_first: &[(libc::c_uint, libc::c_uint)],
+) -> ! {
     let err = report_fd(io);
     if fallback
         && let Some(ready) = &p.cgroup_ready
@@ -3350,31 +3394,43 @@ fn exec_child(p: &Prepared, namespaces: &[(fs::File, libc::c_int)], io: &ChildSt
     }
     for (fd, kind) in namespaces {
         sys::setns(fd.as_raw_fd(), *kind).unwrap_or_else(|e| child_fail(err, "join container", e));
+        // SAFETY: this stage process's own copy, not used again; closing before
+        // `drop_privileges` ensures namespace descriptors never outlive setup.
+        unsafe { libc::close(fd.as_raw_fd()) };
     }
     // SAFETY: valid NUL-terminated path.
     unsafe { libc::chdir(c"/".as_ptr()) };
-    sys::close_now(h.close_first);
+    if !close_first.is_empty() {
+        sys::close_now(close_first);
+    }
     // Changes only where this process's children go.
-    sys::setns(h.pid_ns.as_raw_fd(), libc::CLONE_NEWPID).unwrap_or_else(|e| child_fail(err, "join container", e));
+    sys::setns(pid_ns.as_raw_fd(), libc::CLONE_NEWPID).unwrap_or_else(|e| child_fail(err, "join container", e));
     // SAFETY: this process's own copy, not used again.
-    unsafe { libc::close(h.pid_ns.as_raw_fd()) };
+    unsafe { libc::close(pid_ns.as_raw_fd()) };
     stdio_up(io, false);
-    let (uid, late_profile) = drop_privileges(p, false);
-    // SAFETY: this process is a clone of the agent's one thread, so it is
-    // single-threaded too.
+    let (uid, late_profile, deferred_nproc) = drop_privileges(p, false);
+    // SAFETY: this process is single-threaded.
     match unsafe { sys::clone_parent() } {
         Ok(0) => {
             // `pid_w` and the copies of the standard streams go here.
             sys::close_from(3);
+            if let Some((soft, hard)) = deferred_nproc {
+                super::hostopts::set_rlimits(&[(libc::RLIMIT_NPROC as u32, soft, hard)])
+                    .unwrap_or_else(|e| child_fail(2, "ulimits", e));
+            }
             session(io);
             run_program(p, false, uid, late_profile)
         }
         Ok(pid) => {
             let b = pid.to_ne_bytes();
             // SAFETY: writing a valid buffer to a pipe we hold, then exiting
-            // without unwinding, as a child between clone and exec does.
+            // without unwinding, as a child between clone and exec does. If the
+            // handoff write fails, kill the child so it cannot run untracked.
             unsafe {
-                libc::write(h.pid_w.as_raw_fd(), b.as_ptr().cast(), b.len());
+                if libc::write(pid_w.as_raw_fd(), b.as_ptr().cast(), b.len()) != b.len() as isize {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::_exit(1);
+                }
                 libc::_exit(0)
             }
         }
@@ -3386,23 +3442,36 @@ fn exec_child(p: &Prepared, namespaces: &[(fs::File, libc::c_int)], io: &ChildSt
 /// that PID namespace after closing all but what the container needs, then
 /// clones the container into it with `flags`, as the agent's own child
 /// (CLONE_PARENT), reports its pid and exits. `start` runs in the clone,
-/// told whether clone3 was blocked.
-fn join_pid_child(h: &Handoff<'_>, flags: u64, err: RawFd, start: impl FnOnce(bool) -> !) -> ! {
-    sys::close_now(h.close_first);
-    sys::setns(h.pid_ns.as_raw_fd(), libc::CLONE_NEWPID).unwrap_or_else(|e| child_fail(err, "join PID namespace", e));
+/// told whether it must wait for cgroup placement and unshare its cgroup ns.
+pub(super) fn join_pid_child(
+    pid_ns: &fs::File,
+    pid_w: &OwnedFd,
+    close_first: &[(libc::c_uint, libc::c_uint)],
+    flags: u64,
+    outer_fallback: bool,
+    err: RawFd,
+    start: impl FnOnce(bool, bool) -> !,
+) -> ! {
+    if !close_first.is_empty() {
+        sys::close_now(close_first);
+    }
+    sys::setns(pid_ns.as_raw_fd(), libc::CLONE_NEWPID).unwrap_or_else(|e| child_fail(err, "join PID namespace", e));
     // SAFETY: this process's own copy, not used again.
-    unsafe { libc::close(h.pid_ns.as_raw_fd()) };
+    unsafe { libc::close(pid_ns.as_raw_fd()) };
     // CLONE_PARENT takes the exit signal this process was cloned with, and
     // clone3 refuses one of its own with it.
     let args = CloneArgs { flags: flags | libc::CLONE_PARENT as u64, ..Default::default() };
-    // SAFETY: a clone of the agent's one thread, so single-threaded too.
+    // SAFETY: single-threaded helper stage.
     match unsafe { sys::clone3(&args) } {
-        Ok(c) if c.pid == 0 => start(!c.into_cgroup),
+        Ok(c) if c.pid == 0 => start(outer_fallback, outer_fallback || !c.into_cgroup),
         Ok(c) => {
             let b = c.pid.to_ne_bytes();
             // SAFETY: as in `exec_child`.
             unsafe {
-                libc::write(h.pid_w.as_raw_fd(), b.as_ptr().cast(), b.len());
+                if libc::write(pid_w.as_raw_fd(), b.as_ptr().cast(), b.len()) != b.len() as isize {
+                    libc::kill(c.pid, libc::SIGKILL);
+                    libc::_exit(1);
+                }
                 libc::_exit(0)
             }
         }
@@ -3428,7 +3497,7 @@ fn bind_console(slave: &OwnedFd) {
 fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     stdio_up(io, console);
     session(io);
-    let (uid, late_profile) = drop_privileges(p, console);
+    let (uid, late_profile, _) = drop_privileges(p, console);
     // The child holds a copy of every descriptor the agent had open, the
     // container's cgroup directory among them. Only stdio is needed from
     // here, so the rest go before the chdir: a working directory of
@@ -3499,9 +3568,11 @@ fn session(io: &ChildStdio) {
 
 /// Limits, capabilities, AppArmor, no-new-privileges, seccomp, groups and
 /// user, as the program is to run with them: what a clone of this process
-/// keeps too. Returns the user, and whether the container's own seccomp
-/// profile is still to come, right before execve.
-fn drop_privileges(p: &Prepared, console: bool) -> (libc::uid_t, bool) {
+/// keeps too. Returns the user, whether the container's own seccomp profile
+/// is still to come right before execve, and any `RLIMIT_NPROC` deferred
+/// past an exec helper's `clone_parent()` so a tight non-root `nproc` limit
+/// does not block starting the exec process.
+fn drop_privileges(p: &Prepared, console: bool) -> (libc::uid_t, bool, Option<(u64, u64)>) {
     // From here on stderr is the container's own (the pipe or the terminal),
     // which is where the user will see why a start failed.
     let fail = |what: &str, e: io::Error| -> ! { child_fail(2, what, e) };
@@ -3517,8 +3588,27 @@ fn drop_privileges(p: &Prepared, console: bool) -> (libc::uid_t, bool) {
     }
 
     // While still root with every capability: raising a hard limit needs
-    // CAP_SYS_RESOURCE.
-    apply_rlimits(&p.host.rlimits).unwrap_or_else(|e| fail("ulimits", e));
+    // CAP_SYS_RESOURCE. For exec (which still clones once after switching UID),
+    // defer lowering RLIMIT_NPROC until right after `clone_parent` when the
+    // seccomp profile will allow `prlimit64` (default or late profile).
+    let nproc_res = libc::RLIMIT_NPROC as u32;
+    let can_defer_nproc = !console && (p.profile.is_empty() || p.no_new_privs);
+    let deferred_nproc = if can_defer_nproc {
+        p.host.rlimits.iter().rev().find(|&&(res, _, _)| res == nproc_res).map(|&(_, s, h)| (s, h))
+    } else {
+        None
+    };
+    if let Some((_, hard)) = deferred_nproc {
+        let others: Vec<(u32, u64, u64)> = p.host.rlimits.iter().copied().filter(|&(res, _, _)| res != nproc_res).collect();
+        apply_rlimits(&others).unwrap_or_else(|e| fail("ulimits", e));
+        let mut cur = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: valid writable rlimit struct.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut cur) } == 0 && hard > cur.rlim_max {
+            super::hostopts::set_rlimits(&[(nproc_res, cur.rlim_cur, hard)]).unwrap_or_else(|e| fail("ulimits", e));
+        }
+    } else {
+        apply_rlimits(&p.host.rlimits).unwrap_or_else(|e| fail("ulimits", e));
+    }
     if console
         && let Some(ns) = p.timer_slack_ns
     {
@@ -3587,7 +3677,7 @@ fn drop_privileges(p: &Prepared, console: bool) -> (libc::uid_t, bool) {
     // Explicitly reduce CapEff/CapPrm/CapInh via capset(2) before chdir,
     // pid1::run() (--init never execs), or execve() (`SEC-V-02`).
     apply_effective_caps(uid, p.privileged, p.caps).unwrap_or_else(|e| fail("capabilities", e));
-    (uid, late_profile)
+    (uid, late_profile, deferred_nproc)
 }
 
 /// Working directory, environment and execve, once only 0, 1 and 2 are

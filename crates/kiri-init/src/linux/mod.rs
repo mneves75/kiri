@@ -20,6 +20,7 @@ mod relay;
 mod rmtree;
 mod roots;
 mod seccomp;
+mod stage;
 mod swap;
 mod sys;
 mod tarnum;
@@ -42,6 +43,9 @@ use sys::{boottime_ns, check, mount};
 const DATA: &str = "/var/lib/kiri";
 
 pub fn main() {
+    if let Some((fd, fallback)) = stage::from_args() {
+        stage::run(fd, fallback);
+    }
     install_panic_hook();
     let init_start_ns = boottime_ns();
     let result = run(init_start_ns);

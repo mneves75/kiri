@@ -528,6 +528,17 @@ pub(super) fn is_vm_share_ancestor(path: &str) -> bool {
     matches!(segs.as_slice(), [] | ["mnt"] | ["mnt", "mac"])
 }
 
+/// What a bind volume mounts: the object `device` names now, held open
+/// from its policy check on, and the path that reaches it. The device
+/// is a path a workload may be able to change (a shared directory), so it
+/// is not looked up again for the mount.
+fn bind_source(device: &str) -> io::Result<(std::os::fd::OwnedFd, CString)> {
+    use std::os::fd::AsRawFd;
+    let held = super::container::pin_mount_source(device)?;
+    let path = CString::new(format!("/proc/self/fd/{}", held.as_raw_fd())).map_err(|_| invalid("volume option contains NUL"))?;
+    Ok((held, path))
+}
+
 /// Mounts the volume at `path` unless something already is: `kind` is the
 /// filesystem (`none` for a bind), `flags_hex` and `data` are `o` split as
 /// mount(2) takes it. Errors read as Docker's.
@@ -551,9 +562,9 @@ pub fn ensure(path: &str, kind: &str, device: &str, flags_hex: &str, data: &str)
         return Err(fail(format!("error resolving passed in network volume address: lookup {addr}: no such host")));
     }
     let c = |s: &str| CString::new(s).map_err(|_| invalid("volume option contains NUL"));
-    let (src, target, fstype) = (c(device)?, c(path)?, c(if bind { "none" } else { kind })?);
+    let (target, fstype) = (c(path)?, c(if bind { "none" } else { kind })?);
     let data_c = c(data)?;
-    let mount = |flags: libc::c_ulong, data: Option<&CString>| {
+    let mount = |src: &CString, flags: libc::c_ulong, data: Option<&CString>| {
         // SAFETY: valid NUL-terminated strings, or null for no data.
         let r = unsafe { libc::mount(src.as_ptr(), target.as_ptr(), fstype.as_ptr(), flags, data.map_or(std::ptr::null(), |d| d.as_ptr().cast())) };
         if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
@@ -561,16 +572,17 @@ pub fn ensure(path: &str, kind: &str, device: &str, flags_hex: &str, data: &str)
     let result = if bind {
         // A bind takes no other flags at first; attributes such as ro/nosuid/nodev/noexec are applied by remount.
         let remount_attrs = flags & BIND_REMOUNT_ATTRS;
-        mount(flags & (libc::MS_BIND | libc::MS_REC), None).and_then(|()| {
+        bind_source(device).and_then(|(_held, src)| {
+            mount(&src, flags & (libc::MS_BIND | libc::MS_REC), None)?;
             if remount_attrs != 0 {
-                mount(libc::MS_BIND | libc::MS_REMOUNT | remount_attrs | (flags & libc::MS_REC), None)
+                mount(&src, libc::MS_BIND | libc::MS_REMOUNT | remount_attrs | (flags & libc::MS_REC), None)
             } else {
                 Ok(())
             }
         })
     } else {
         // Enforce MS_NOSUID | MS_NODEV on network/tmpfs volumes for defense in depth.
-        mount(flags | libc::MS_NOSUID | libc::MS_NODEV, (!data.is_empty()).then_some(&data_c))
+        mount(&c(device)?, flags | libc::MS_NOSUID | libc::MS_NODEV, (!data.is_empty()).then_some(&data_c))
     };
     result.map_err(|e| {
         // As Docker's mount error: `mount src:target, flags: 0x…, data: …: errno`,
@@ -657,6 +669,57 @@ mod tests {
     #[test]
     fn passwords_stay_out_of_errors() {
         assert_eq!(hide_password("username=u,password=secret,vers=3.0"), "username=u,password=********,vers=3.0");
+    }
+
+    /// A bind volume's source is the directory checked, also after its path
+    /// is pointed somewhere else.
+    #[test]
+    fn a_bind_volume_mounts_the_source_it_checked() {
+        let base = std::env::temp_dir().join(format!("kiri-bind-source-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (shared, checked, other, target) = (base.join("shared"), base.join("checked"), base.join("other"), base.join("target"));
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(shared.join("which"), "checked").unwrap();
+        std::fs::write(other.join("which"), "swapped").unwrap();
+        // Verify the kernel accepts the pinned /proc/self/fd path for both bind
+        // and read-only remount in the same mount namespace, and exposes the
+        // checked directory's contents even after the path is swapped.
+        let mounted = std::thread::spawn(move || {
+            super::super::sys::unshare(libc::CLONE_NEWNS).unwrap();
+            super::super::sys::remount(c"/", libc::MS_REC | libc::MS_PRIVATE).unwrap();
+            let (_held, src) = bind_source(shared.to_str().unwrap()).unwrap();
+            std::fs::rename(&shared, &checked).unwrap();
+            std::os::unix::fs::symlink(&other, &shared).unwrap();
+            let reached = std::fs::read_link(src.to_str().unwrap()).unwrap();
+            assert_eq!(reached, checked, "the mount takes the object checked, not what the path names now");
+            let target_c = CString::new(target.to_str().unwrap()).unwrap();
+            // SAFETY: valid NUL-terminated strings.
+            if unsafe { libc::mount(src.as_ptr(), target_c.as_ptr(), c"none".as_ptr(), libc::MS_BIND | libc::MS_REC, std::ptr::null()) } != 0 {
+                panic!("bind mount failed: {}", io::Error::last_os_error());
+            }
+            if unsafe {
+                libc::mount(
+                    src.as_ptr(),
+                    target_c.as_ptr(),
+                    c"none".as_ptr(),
+                    libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_REC,
+                    std::ptr::null(),
+                )
+            } != 0
+            {
+                panic!("remount ro failed: {}", io::Error::last_os_error());
+            }
+            let content = std::fs::read_to_string(target.join("which")).unwrap();
+            let ro = std::fs::write(target.join("probe"), "x").is_err();
+            (content, ro)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(mounted.0, "checked", "mount exposed swapped target instead of checked directory");
+        assert!(mounted.1, "read-only remount on pinned bind volume must hold");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
