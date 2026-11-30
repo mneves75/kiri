@@ -237,7 +237,9 @@ fn set_cloexec(fd: RawFd) {
 
 fn write_stage_memfd(data: &[u8]) -> io::Result<OwnedFd> {
     // SAFETY: valid NUL-terminated name and flags.
-    let fd = unsafe { libc::syscall(libc::SYS_memfd_create, c"kiri-stage".as_ptr(), libc::MFD_CLOEXEC) };
+    let fd = unsafe {
+        libc::syscall(libc::SYS_memfd_create, c"kiri-stage".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+    };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -245,6 +247,11 @@ fn write_stage_memfd(data: &[u8]) -> io::Result<OwnedFd> {
     let mut file = unsafe { File::from_raw_fd(fd as RawFd) };
     file.write_all(data)?;
     file.seek(SeekFrom::Start(0))?;
+    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    // SAFETY: sealing our freshly created MFD_ALLOW_SEALING memfd makes it immutable.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(OwnedFd::from(file))
 }
 

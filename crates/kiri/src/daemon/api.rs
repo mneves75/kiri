@@ -986,7 +986,17 @@ fn image_inspect(engine: &Engine, name: &str) -> Result<Value, Error> {
 }
 
 fn image_remove(engine: &Engine, name: &str, force: bool) -> Result<Value, Error> {
-    let i = engine.image(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
+    let i = match engine.image(name)? {
+        Some(i) => i,
+        // Allow removing a legacy index row whose exact name is no longer
+        // selectable by digest-pinned lookups.
+        None => engine
+            .store
+            .images()?
+            .into_iter()
+            .find(|i| i.name == name)
+            .ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?,
+    };
     // With another tag on the same image, removing this one only untags it.
     // Another image sharing `config_digest` with different layer blobs is NOT
     // another tag on these blobs, so removing this one still checks containers.

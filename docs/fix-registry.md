@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### no issue Containers, Images & Volumes: run PID-joining setup in a fresh stage, validate digest-pinned lookups, and pin recursive bind-volume remounts (unreleased)
+- Fixes: no issue (`docker exec` and `run --pid container:` now re-exec `kiri-init` via `execveat` with a sealed anonymous `memfd` before entering the target PID namespace so no copy of the guest agent's address space crosses into the container; `exec` defers lowering `RLIMIT_NPROC` past its internal clone when seccomp permits, kills an unreported child on handoff write failure, and fixes joined-start cgroup-namespace fallback; exact-name image lookups require digest-pinned rows to match their own manifest/index digest while `docker rmi` still removes legacy rows; local-driver bind volumes mount from their pinned `/proc/self/fd` descriptor, apply `ro`/`nosuid`/`nodev`/`noexec` attributes recursively across submounts via `mount_setattr(AT_RECURSIVE)` / `mountinfo` fallback, and detach on remount error; failed starts clear queued early stdin and EOF)
+- Caused: none known
+- Caused by: -
+- Check: `an_index_rows_false_pin_names_nothing`, `a_bind_volume_mounts_the_source_it_checked`, `exec_payload_round_trips_through_memfd`, `join_pid_payload_and_fd_helpers_round_trip`, `execveat_with_cloexec_fd_replaces_process_image`, `early_input_is_bounded_and_waits_and_k8s_node_requires_canonical_name`, `crates/kiri-init/src/linux/stage.rs`, `crates/kiri-init/src/linux/volmount.rs`, `crates/kiri-image/src/store.rs`, `crates/kiri/src/daemon/api.rs`, `crates/kiri/src/daemon/engine.rs`
+
 ### no issue Containers: a `docker pause` sent with a `docker exec` no longer fails the exec with a server error (unreleased)
 - Fixes: no issue (the guest refuses an exec into a frozen cgroup; a pause could freeze the container after the engine looked at its paused state and before the exec's process existed, so the exec failed with `unable to upgrade to tcp, received 500`; freezing, thawing and making an exec's process now take turns, so the exec either runs, thawed with the container, or is refused as paused)
 - Caused: none known

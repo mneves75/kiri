@@ -9,7 +9,7 @@
 //! removal, or on agent sweep.
 
 use std::collections::HashMap;
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -539,6 +539,56 @@ fn bind_source(device: &str) -> io::Result<(std::os::fd::OwnedFd, CString)> {
     Ok((held, path))
 }
 
+/// Applies `remount_attrs` to a freshly bound volume target. When `recursive`
+/// is set (`rbind`), applies them to every submount beneath `target` via
+/// `mount_setattr(AT_RECURSIVE)` (falling back to `/proc/self/mountinfo`),
+/// because Linux ignores `MS_REC` on `MS_BIND | MS_REMOUNT`.
+fn remount_bind_attrs(target: &CStr, path: &str, remount_attrs: libc::c_ulong, recursive: bool) -> io::Result<()> {
+    let remount_one = |mp: &CStr, flags: libc::c_ulong| {
+        // SAFETY: valid NUL-terminated strings.
+        let r = unsafe { libc::mount(c"none".as_ptr(), mp.as_ptr(), c"none".as_ptr(), libc::MS_BIND | libc::MS_REMOUNT | flags, std::ptr::null()) };
+        if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    };
+    if !recursive {
+        return remount_one(target, remount_attrs);
+    }
+    let setattr_supported = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    if remount_attrs & !setattr_supported == 0 {
+        let mut attr_set = 0u64;
+        if remount_attrs & libc::MS_RDONLY != 0 {
+            attr_set |= super::sys::MOUNT_ATTR_RDONLY;
+        }
+        if remount_attrs & libc::MS_NOSUID != 0 {
+            attr_set |= super::sys::MOUNT_ATTR_NOSUID;
+        }
+        if remount_attrs & libc::MS_NODEV != 0 {
+            attr_set |= super::sys::MOUNT_ATTR_NODEV;
+        }
+        if remount_attrs & libc::MS_NOEXEC != 0 {
+            attr_set |= super::sys::MOUNT_ATTR_NOEXEC;
+        }
+        if super::sys::mount_setattr_recursive(target, attr_set).is_ok() {
+            return Ok(());
+        }
+    }
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+    let target_path = Path::new(path);
+    let subs = super::container::submounts_under(&mountinfo, target_path);
+    let mut remounted_target = false;
+    for entry in &subs {
+        if entry.mount_point == target_path {
+            remounted_target = true;
+        }
+        let mp = super::sys::cstr(&entry.mount_point)?;
+        let existing = super::container::mount_opts_flags(&entry.options);
+        remount_one(&mp, remount_attrs | existing)?;
+    }
+    if !remounted_target {
+        remount_one(target, remount_attrs)?;
+    }
+    Ok(())
+}
+
 /// Mounts the volume at `path` unless something already is: `kind` is the
 /// filesystem (`none` for a bind), `flags_hex` and `data` are `o` split as
 /// mount(2) takes it. Errors read as Docker's.
@@ -574,11 +624,15 @@ pub fn ensure(path: &str, kind: &str, device: &str, flags_hex: &str, data: &str)
         let remount_attrs = flags & BIND_REMOUNT_ATTRS;
         bind_source(device).and_then(|(_held, src)| {
             mount(&src, flags & (libc::MS_BIND | libc::MS_REC), None)?;
-            if remount_attrs != 0 {
-                mount(&src, libc::MS_BIND | libc::MS_REMOUNT | remount_attrs | (flags & libc::MS_REC), None)
-            } else {
-                Ok(())
+            if remount_attrs != 0
+                && let Err(e) = remount_bind_attrs(&target, path, remount_attrs, flags & libc::MS_REC != 0)
+            {
+                // Never leave an unhardened bind mounted if applying attributes failed.
+                // SAFETY: valid NUL-terminated target path just mounted above.
+                unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
+                return Err(e);
             }
+            Ok(())
         })
     } else {
         // Enforce MS_NOSUID | MS_NODEV on network/tmpfs volumes for defense in depth.
@@ -690,6 +744,13 @@ mod tests {
             super::super::sys::unshare(libc::CLONE_NEWNS).unwrap();
             super::super::sys::remount(c"/", libc::MS_REC | libc::MS_PRIVATE).unwrap();
             let (_held, src) = bind_source(shared.to_str().unwrap()).unwrap();
+            let sub = shared.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            let sub_c = CString::new(sub.to_str().unwrap()).unwrap();
+            // SAFETY: valid NUL-terminated strings; tmpfs submount inside this private mount ns.
+            if unsafe { libc::mount(c"tmpfs".as_ptr(), sub_c.as_ptr(), c"tmpfs".as_ptr(), 0, std::ptr::null()) } != 0 {
+                panic!("submount tmpfs failed: {}", io::Error::last_os_error());
+            }
             std::fs::rename(&shared, &checked).unwrap();
             std::os::unix::fs::symlink(&other, &shared).unwrap();
             let reached = std::fs::read_link(src.to_str().unwrap()).unwrap();
@@ -699,26 +760,17 @@ mod tests {
             if unsafe { libc::mount(src.as_ptr(), target_c.as_ptr(), c"none".as_ptr(), libc::MS_BIND | libc::MS_REC, std::ptr::null()) } != 0 {
                 panic!("bind mount failed: {}", io::Error::last_os_error());
             }
-            if unsafe {
-                libc::mount(
-                    src.as_ptr(),
-                    target_c.as_ptr(),
-                    c"none".as_ptr(),
-                    libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_REC,
-                    std::ptr::null(),
-                )
-            } != 0
-            {
-                panic!("remount ro failed: {}", io::Error::last_os_error());
-            }
+            remount_bind_attrs(&target_c, target.to_str().unwrap(), libc::MS_RDONLY, true).unwrap();
             let content = std::fs::read_to_string(target.join("which")).unwrap();
             let ro = std::fs::write(target.join("probe"), "x").is_err();
-            (content, ro)
+            let sub_ro = std::fs::write(target.join("sub/probe"), "x").is_err();
+            (content, ro, sub_ro)
         })
         .join()
         .unwrap();
         assert_eq!(mounted.0, "checked", "mount exposed swapped target instead of checked directory");
         assert!(mounted.1, "read-only remount on pinned bind volume must hold");
+        assert!(mounted.2, "recursive read-only remount must also lock submounts");
         let _ = std::fs::remove_dir_all(&base);
     }
 

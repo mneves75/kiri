@@ -2619,10 +2619,10 @@ fn is_cgroup_source(src: &Path) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct MountInfoEntry {
-    mount_point: PathBuf,
-    fstype: String,
-    options: String,
+pub(super) struct MountInfoEntry {
+    pub(super) mount_point: PathBuf,
+    pub(super) fstype: String,
+    pub(super) options: String,
 }
 
 fn unescape_mount_bytes(raw: &str) -> Vec<u8> {
@@ -2669,7 +2669,7 @@ fn parse_mountinfo(mountinfo: &str) -> Vec<MountInfoEntry> {
 }
 
 /// Active mountpoints in `mountinfo` at or beneath `target`.
-fn submounts_under(mountinfo: &str, target: &Path) -> Vec<MountInfoEntry> {
+pub(super) fn submounts_under(mountinfo: &str, target: &Path) -> Vec<MountInfoEntry> {
     parse_mountinfo(mountinfo)
         .into_iter()
         .filter(|e| e.mount_point == target || e.mount_point.starts_with(target))
@@ -2686,7 +2686,7 @@ fn cgroup_mounts_under(mountinfo: &str, target: &Path) -> Vec<MountInfoEntry> {
 
 /// Translates mountinfo per-mount option words into `mount(2)` flags so locked
 /// flags in a user namespace are preserved during `MS_BIND | MS_REMOUNT`.
-fn mount_opts_flags(opts: &str) -> libc::c_ulong {
+pub(super) fn mount_opts_flags(opts: &str) -> libc::c_ulong {
     let mut f = 0 as libc::c_ulong;
     for w in opts.split(',') {
         match w {
