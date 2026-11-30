@@ -232,6 +232,14 @@ To trust a private certificate authority at a Kiri Share edge only, set `KIRI_SH
   "Prevent automatic sleeping when the display is off" in System Settings
   (Battery › Options on a laptop, Energy on a desktop Mac).
 
+- **`docker exec` needs to create one process before the program runs.**
+  Kiri sets an exec up in a process of its own and only then creates the
+  one that runs the program, so an exec fails with `clone: EPERM` in a
+  container whose own seccomp profile (`--security-opt seccomp=profile.json`)
+  denies `clone` and `clone3`, and with `clone: EAGAIN` when `--pids-limit`
+  leaves room for no more than one more process. Docker's default profile
+  and Kiri's allow it.
+
 - **`docker build --add-host name:host-gateway` with BuildKit fails** with
   `host-gateway is not supported by the docker-container driver`. buildx
   refuses `host-gateway` for every builder except Docker's built-in one, and
