@@ -5500,23 +5500,32 @@ impl Engine {
     /// start, so the client's socket fills and holds the rest back, as with
     /// Docker (`docker run -i` attaches and sends before it starts).
     pub fn input(&self, id: &str, data: &[u8]) -> io::Result<()> {
-        {
-            let mut st = self.lock();
-            loop {
-                let Some(c) = st.containers.get_mut(id) else { break };
-                if c.live {
-                    break;
-                }
-                if c.status == Status::Exited {
-                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "container has exited"));
-                }
-                if c.early_input.is_empty() || c.early_input.len().saturating_add(data.len()) <= Self::MAX_EARLY_INPUT {
-                    c.early_input.extend_from_slice(data);
-                    return Ok(());
-                }
+        let fits = |c: &Container| c.early_input.is_empty() || c.early_input.len().saturating_add(data.len()) <= Self::MAX_EARLY_INPUT;
+        loop {
+            // The wait holds only the shared lock: `lock()` would change
+            // `rev`, and with it every list cached on it, while it waits.
+            let st = self.read();
+            if st.containers.get(id).is_some_and(|c| !c.live && c.status != Status::Exited && !fits(c)) {
+                let seq = self.changed_seq.lock().unwrap_or_else(|e| e.into_inner());
+                let cur = *seq;
+                drop(st);
                 // Not every change that ends the wait is notified: look again
                 // now and then.
-                st = self.wait_changed_timeout(st, Duration::from_millis(100));
+                drop(self.changed.wait_timeout_while(seq, Duration::from_millis(100), |s| *s == cur).unwrap_or_else(|e| e.into_inner()));
+                continue;
+            }
+            drop(st);
+            let mut st = self.lock();
+            let Some(c) = st.containers.get_mut(id) else { break };
+            if c.live {
+                break;
+            }
+            if c.status == Status::Exited {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "container has exited"));
+            }
+            if fits(c) {
+                c.early_input.extend_from_slice(data);
+                return Ok(());
             }
         }
         self.vm()?.input(id, data)
@@ -11665,8 +11674,10 @@ mod exit_forwards_tests {
         // the process waiting for the rest of its stdin forever.
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
+            let rev = engine.read().rev;
             s.spawn(|| tx.send(engine.input(&id, &[b'y'])).unwrap());
             assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "it waits while the container has not started");
+            assert_eq!(engine.read().rev, rev, "waiting changes nothing a cached list depends on");
             {
                 let st = engine.lock();
                 let c = st.containers.get(&id).unwrap();
