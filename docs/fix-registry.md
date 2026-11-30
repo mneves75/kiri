@@ -13,6 +13,18 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### no issue Containers: `docker run -i` with more than 256 KiB of stdin no longer hangs (unreleased)
+- Fixes: no issue (stdin sent before the container started was refused past 256 KiB, which ended the copy without closing the process's stdin, so `head -c 1000000 /dev/zero | docker run -i --rm alpine wc -c` waited forever; past that bound the copy now waits for the start, and the client's socket holds the rest back, as with Docker)
+- Caused: none known
+- Caused by: the pre-start stdin bound in this branch's daemon hardening (unreleased)
+- Check: `stdin-large`, `stdin-200mb`, `stdin-slow-reader`, `crates/kiri/src/daemon/engine.rs`
+
+### no issue Containers: `docker exec` and `run --pid container:` set a process up before it appears in its container (unreleased)
+- Fixes: no issue (an exec now joins the container's namespaces, closes the engine's descriptors and drops its privileges in a first child that stays outside the container, and only then creates the process that runs the program; a start that joins another container's PID namespace hands over the same way; `docker exec` into a paused container is refused at once, as Moby does; a container whose own seccomp profile denies `clone` can no longer be exec'd into)
+- Caused: none known
+- Caused by: -
+- Check: `an-exec-starts-holding-only-its-own-descriptors`, `a-joined-start-holds-only-its-own-descriptors`, `pid-container-sees`, `pid-container-pid1`, `crates/kiri-init/src/linux/container.rs`, `crates/kiri-init/src/linux/sys.rs`
+
 ### no issue Images & Engine: `docker load` takes tags only, as Moby does, and `kiri import` pulls digest-pinned images by digest (unreleased)
 - Fixes: no issue (`docker load` names an image only by its tags again, and `kiri import` pulls an image pinned by digest by that digest; hardening in the image store, the build mirror's load session, `images/create?fromSrc`, bind mount setup and the container list cache)
 - Caused: none known

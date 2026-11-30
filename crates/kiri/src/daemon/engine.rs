@@ -5495,20 +5495,28 @@ impl Engine {
     /// container cannot OOM-kill the host daemon.
     const MAX_EARLY_INPUT: usize = 256 * 1024;
 
+    /// Sends stdin to a container or exec. Before a container starts it is
+    /// kept, up to `MAX_EARLY_INPUT`; past that the caller waits for the
+    /// start, so the client's socket fills and holds the rest back, as with
+    /// Docker (`docker run -i` attaches and sends before it starts).
     pub fn input(&self, id: &str, data: &[u8]) -> io::Result<()> {
         {
             let mut st = self.lock();
-            if let Some(c) = st.containers.get_mut(id) {
-                if !c.live {
-                    if c.status == Status::Exited {
-                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "container has exited"));
-                    }
-                    if c.early_input.len().saturating_add(data.len()) > Self::MAX_EARLY_INPUT {
-                        return Err(io::Error::new(io::ErrorKind::WriteZero, "container pre-start stdin buffer full"));
-                    }
+            loop {
+                let Some(c) = st.containers.get_mut(id) else { break };
+                if c.live {
+                    break;
+                }
+                if c.status == Status::Exited {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "container has exited"));
+                }
+                if c.early_input.is_empty() || c.early_input.len().saturating_add(data.len()) <= Self::MAX_EARLY_INPUT {
                     c.early_input.extend_from_slice(data);
                     return Ok(());
                 }
+                // Not every change that ends the wait is notified: look again
+                // now and then.
+                st = self.wait_changed_timeout(st, Duration::from_millis(100));
             }
         }
         self.vm()?.input(id, data)
@@ -11641,7 +11649,7 @@ mod exit_forwards_tests {
     }
 
     #[test]
-    fn early_input_is_bounded_and_k8s_node_requires_canonical_name() {
+    fn early_input_is_bounded_and_waits_and_k8s_node_requires_canonical_name() {
         let (engine, id, dir) = engine_running("early-input-and-k8s-name");
         // Mark back to Created/not-live so `Engine::input` exercises `early_input`.
         {
@@ -11652,13 +11660,29 @@ mod exit_forwards_tests {
         }
         let exact = vec![b'x'; Engine::MAX_EARLY_INPUT];
         engine.input(&id, &exact).unwrap();
-        let err = engine.input(&id, &[b'y']).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        // More input than the buffer holds waits for the start (the client's
+        // socket fills up behind it) instead of failing, which would leave
+        // the process waiting for the rest of its stdin forever.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| tx.send(engine.input(&id, &[b'y'])).unwrap());
+            assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "it waits while the container has not started");
+            {
+                let st = engine.lock();
+                let c = st.containers.get(&id).unwrap();
+                assert_eq!(c.early_input.len(), Engine::MAX_EARLY_INPUT);
+                assert!(!super::is_k8s_node(c));
+            }
+            engine.lock().containers.get_mut(&id).unwrap().status = Status::Exited;
+            engine.notify_changed();
+            let err = rx.recv_timeout(Duration::from_secs(5)).expect("an exit ends the wait").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        });
         {
-            let st = engine.lock();
-            let c = st.containers.get(&id).unwrap();
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
             assert_eq!(c.early_input.len(), Engine::MAX_EARLY_INPUT);
-            assert!(!super::is_k8s_node(c));
+            c.status = Status::Created;
         }
 
         // An arbitrary container carrying `dev.kiri.k8s` must NOT qualify as the managed k8s node.
