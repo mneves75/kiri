@@ -317,7 +317,9 @@ limits() {
   # Every exec, from the moment it appears in its container, holds only its
   # own descriptors (the engine's fd 3 is a socket).
   eq an-exec-starts-holding-only-its-own-descriptors "0" '$D run -d --name edge-ptrace --cap-add SYS_PTRACE alpine:3.21 sh -c "while :; do for p in /proc/[0-9]*; do [ \$p = /proc/\$\$ ] || { [ -S \$p/fd/3 ] && echo \$p >> /tmp/leak; }; done; done" >/dev/null; for i in $(seq 1 40); do $D exec edge-ptrace true; done; $D exec edge-ptrace sh -c "sort -u /tmp/leak 2>/dev/null | wc -l"'
-  $D rm -f edge-bystander edge-oom edge-ptrace >/dev/null 2>&1
+  # So does a container started in another's PID namespace (no socket at all).
+  eq a-joined-start-holds-only-its-own-descriptors "0" '$D run -d --name edge-ptrace-join --cap-add SYS_PTRACE alpine:3.21 sh -c "while :; do for p in /proc/[0-9]*; do [ \$p = /proc/\$\$ ] || for f in \$p/fd/*; do [ -S \$f ] && echo \$p >> /tmp/leak; done; done; done" >/dev/null; for i in $(seq 1 20); do $D run --rm --pid container:edge-ptrace-join alpine:3.21 true; done; $D exec edge-ptrace-join sh -c "sort -u /tmp/leak 2>/dev/null | wc -l"'
+  $D rm -f edge-bystander edge-oom edge-ptrace edge-ptrace-join >/dev/null 2>&1
 }
 
 crash() {
