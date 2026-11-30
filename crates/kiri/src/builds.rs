@@ -367,7 +367,7 @@ pub(crate) fn stored_pinned(store: &kiri_image::Store, name: &str) -> io::Result
         .with_images(|images| {
             let found = images
                 .iter()
-                .find(|i| i.name == name || i.digest == name || r.as_ref().is_some_and(|r| i.matches(r)))
+                .find(|i| i.named(name) || i.digest == name || r.as_ref().is_some_and(|r| i.matches(r)))
                 // An untagged image goes by its ID, whole or the window's short form.
                 .or_else(|| images.iter().find(|i| !id.is_empty() && i.config_digest.trim_start_matches("sha256:").starts_with(id)))
                 .cloned()?;

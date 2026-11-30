@@ -5110,8 +5110,11 @@ impl Engine {
         // Lost may have run before this start finished allocating addresses.
         // Reclaim those even when preserving the crash's exit accounting.
         if let Some(c) = st.containers.get_mut(id) {
-            // A start that failed sends no `start`.
+            // A start that failed sends no `start` and drops any early input
+            // queued for it so a later start does not replay stale bytes or EOF.
             c.start_owed = false;
+            c.early_input.clear();
+            c.early_close = false;
             if let Some(ip) = c.ip.take() {
                 self.release_ip(&c.spec.network_mode, ip);
             }
@@ -7125,8 +7128,8 @@ fn image_named(images: Vec<Image>, name: &str) -> Option<Image> {
     let reference = kiri_image::Reference::parse(name).ok();
     let short = reference.as_ref().map(|r| r.short()).unwrap_or_else(|| name.to_owned());
     images.into_iter().find(|i| {
-        i.name == short
-            || i.name == name
+        i.named(&short)
+            || i.named(name)
             || reference.as_ref().is_some_and(|r| i.matches(r))
             || i.config_digest == name
             || i.config_digest.strip_prefix("sha256:").is_some_and(|h| name.len() >= 12 && h.starts_with(name))
@@ -11734,6 +11737,15 @@ mod exit_forwards_tests {
             let c = st.containers.get_mut(&id).unwrap();
             assert_eq!(c.early_input.len(), Engine::MAX_EARLY_INPUT);
             c.status = Status::Created;
+        }
+        engine.close_stdin(&id).unwrap();
+        let spec = engine.read().containers.get(&id).unwrap().spec.clone();
+        engine.fail_start_code(&id, &spec, 127);
+        {
+            let st = engine.read();
+            let c = st.containers.get(&id).unwrap();
+            assert!(c.early_input.is_empty(), "a failed start must clear queued early input");
+            assert!(!c.early_close, "a failed start must clear queued early EOF");
         }
 
         // An arbitrary container carrying `dev.kiri.k8s` must NOT qualify as the managed k8s node.

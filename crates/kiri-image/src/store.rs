@@ -113,11 +113,23 @@ impl Image {
         i
     }
 
+    /// True if this image is called `name`. A name pinned by digest counts
+    /// only while that digest is the image's own manifest or index: an
+    /// index written by an earlier build can hold one that is not.
+    pub fn named(&self, name: &str) -> bool {
+        self.name == name && self.pin_holds()
+    }
+
+    /// False for a name pinned to a digest that is not this image's.
+    fn pin_holds(&self) -> bool {
+        self.name.rsplit_once('@').is_none_or(|(_, d)| d == self.digest || Some(d) == self.index_digest.as_deref())
+    }
+
     /// True if `r` names this image: its name, or a digest of its repository
     /// that is the image's manifest or the index it came from.
     pub fn matches(&self, r: &Reference) -> bool {
         if !r.is_digest() {
-            return self.name == r.short();
+            return self.named(&r.short());
         }
         let same_repo = Reference::parse(&self.name).is_ok_and(|n| n.registry == r.registry && n.repository == r.repository);
         same_repo && (self.digest == r.reference || self.index_digest.as_deref() == Some(r.reference.as_str()))
@@ -622,7 +634,7 @@ impl Store {
     pub fn find(&self, name: &str) -> io::Result<Option<Image>> {
         let r = Reference::parse(name).ok();
         let images = self.images_arc()?;
-        Ok(images.iter().find(|i| i.name == name || i.digest == name || r.as_ref().is_some_and(|r| i.matches(r))).cloned())
+        Ok(images.iter().find(|i| i.named(name) || i.digest == name || r.as_ref().is_some_and(|r| i.matches(r))).cloned())
     }
 
     /// As [`Store::find`], holding every blob the found image references
@@ -633,7 +645,7 @@ impl Store {
         self.with_images(|images| {
             let found = images
                 .iter()
-                .find(|i| i.name == name || i.digest == name || r.as_ref().is_some_and(|r| i.matches(r)))
+                .find(|i| i.named(name) || i.digest == name || r.as_ref().is_some_and(|r| i.matches(r)))
                 .cloned()?;
             let pins = self.hold_image(&found);
             Some((found, pins))
@@ -657,7 +669,7 @@ impl Store {
         // repo@sha256:D` finds it by that name and pulls nothing. Only the
         // registry manifest (or index) the image came from may be that D, so no
         // archive, build or tag can claim one it is not.
-        if let Some(bad) = new_images.iter().find(|i| i.name.rsplit_once('@').is_some_and(|(_, d)| d != i.digest && Some(d) != i.index_digest.as_deref())) {
+        if let Some(bad) = new_images.iter().find(|i| !i.pin_holds()) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: its digest names other content", bad.name)));
         }
         let _lock = self.lock_index()?;
@@ -689,7 +701,8 @@ impl Store {
         let _lock = self.lock_index()?;
         let mut images = self.read_locked()?;
         let Some(repo) = images.iter().find(|i| i.name == name && i.config_digest == config_digest).map(|i| i.repo().to_owned()) else { return Ok(()) };
-        for i in images.iter_mut().filter(|i| i.config_digest == config_digest && i.repo() == repo) {
+        // A name pinned by digest keeps the digest it names.
+        for i in images.iter_mut().filter(|i| i.config_digest == config_digest && i.repo() == repo && !i.name.contains('@')) {
             i.digest = digest.to_owned();
             i.index_digest = None;
         }
@@ -1493,6 +1506,35 @@ mod tests {
         assert!(store.put_images(vec![img("ok:1".into(), None), img(format!("x@{other}"), None)]).is_err());
         assert!(store.find("ok:1").unwrap().is_none(), "one bad name refuses the whole batch");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An index an earlier build wrote may already hold a name pinned to a
+    /// digest that is not the image's: no lookup by that name finds it, and
+    /// a push does not move a pinned name's digest either.
+    #[test]
+    fn an_index_rows_false_pin_names_nothing() {
+        let dir = scratch("legacy-false-pin");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (man, cfg, pushed) = (format!("sha256:{}", "a".repeat(64)), format!("sha256:{}", "c".repeat(64)), format!("sha256:{}", "d".repeat(64)));
+        let img = |name: String, digest: &str| Image {
+            name, digest: digest.to_owned(), index_digest: None, config_digest: cfg.clone(), layers: Vec::new(), size: 0,
+            platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(), mirror: None,
+        };
+        let (false_pin, true_pin) = (format!("postgres@{man}"), format!("alpine@{man}"));
+        let rows = vec![img(false_pin.clone(), &cfg), img(true_pin.clone(), &man), img("alpine:3".into(), &cfg)];
+        fs::write(dir.join("images.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
+        let store = Store::open(&dir).unwrap();
+        assert!(store.find(&false_pin).unwrap().is_none());
+        assert!(store.find_pinned(&false_pin).unwrap().is_none());
+        assert_eq!(store.find(&true_pin).unwrap().unwrap().name, true_pin, "a pin that holds still finds its image");
+        assert!(store.images().unwrap().iter().any(|i| i.name == false_pin), "the row stays listed, and removable");
+        store.set_pushed("alpine:3", &cfg, &pushed).unwrap();
+        let after = store.images().unwrap();
+        assert_eq!(after.iter().find(|i| i.name == "alpine:3").unwrap().digest, pushed);
+        assert_eq!(after.iter().find(|i| i.name == true_pin).unwrap().digest, man, "the pinned name keeps its digest");
+        assert_eq!(store.find(&true_pin).unwrap().unwrap().name, true_pin);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

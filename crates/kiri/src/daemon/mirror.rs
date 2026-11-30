@@ -1344,7 +1344,7 @@ fn lookup(store: &kiri_image::Store, path: &str, token: &str) -> Option<Found> {
         // mirror and pull the platform it asked for.
         let (i, _pin) = store
             .with_images(|images| {
-                let i = images.iter().find(|i| i.name == wanted && serve_tag(i))?.clone();
+                let i = images.iter().find(|i| i.named(&wanted) && serve_tag(i))?.clone();
                 let pin = store.pin(&i.config_digest);
                 Some((i, pin))
             })
