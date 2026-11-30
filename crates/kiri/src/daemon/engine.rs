@@ -1846,11 +1846,11 @@ pub struct Engine {
     /// Serialises sending layers, so two creates of a new image don't send
     /// the same layers twice.
     layers: Mutex<()>,
-    /// Held while a container is frozen or thawed, and while an exec's
-    /// process is made: the guest refuses an exec into a frozen cgroup, so
-    /// a pause must not land between the exec's look at `paused` and its
-    /// process existing.
-    freezing: Mutex<()>,
+    /// Held exclusively while a container is frozen or thawed, and shared
+    /// while an exec's process is made: the guest refuses an exec into a
+    /// frozen cgroup, so a pause must not land between the exec's look at
+    /// `paused` and its process existing. Execs do not wait for each other.
+    freezing: RwLock<()>,
     records: PathBuf,
     /// Serialises writes of `containers.json`. Taken before the engine's
     /// state lock, never while holding it.
@@ -2105,7 +2105,7 @@ impl Engine {
             changed_seq: Mutex::new(0),
             changed: Condvar::new(),
             layers: Mutex::new(()),
-            freezing: Mutex::new(()),
+            freezing: RwLock::new(()),
             records,
             saving: Mutex::new(()),
             records_damage: Mutex::new(Damage::default()),
@@ -5911,7 +5911,7 @@ impl Engine {
         // forever, and stop, kill and rm behind it. So pause and unpause
         // wait for the start, as exec and copy do.
         let id = self.resolve_after_start(key)?;
-        let freezing = self.freezing.lock().unwrap_or_else(|e| e.into_inner());
+        let freezing = self.freezing.write().unwrap_or_else(|e| e.into_inner());
         {
             let st = self.lock();
             let c = st.containers.get(&id).ok_or_else(|| gone(&id))?;
@@ -6289,7 +6289,7 @@ impl Engine {
     fn thaw_for_signal(&self, id: &str) {
         if self.is_paused(id) {
             if let Some(vm) = self.awake() {
-                let freezing = self.freezing.lock().unwrap_or_else(|e| e.into_inner());
+                let freezing = self.freezing.write().unwrap_or_else(|e| e.into_inner());
                 if vm.freeze(id, false).is_ok() {
                     if let Some(c) = self.lock().containers.get_mut(id) {
                         c.paused = false;
@@ -6686,7 +6686,7 @@ impl Engine {
         flags |= exec_security.0;
         let console = config.console_size;
         self.wait_for_start(&container_id);
-        let freezing = self.freezing.lock().unwrap_or_else(|e| e.into_inner());
+        let freezing = self.freezing.read().unwrap_or_else(|e| e.into_inner());
         let conflict = {
             let st = self.lock();
             match st.containers.get(&container_id) {
@@ -11459,12 +11459,22 @@ mod exit_forwards_tests {
         assert_eq!(engine.boot_attempts.load(Ordering::SeqCst), attempts_before, "paused exec_start must not touch VM");
         assert!(engine.with_exec(&exec_id, |e| !e.running && e.exit_code.is_none()).unwrap());
 
+        // Another exec making its process does not hold this one up.
+        {
+            let _other_exec = engine.freezing.read().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|s| {
+                s.spawn(|| tx.send(engine.exec_start(&exec_id).map(|_| ())).unwrap());
+                assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(Err(Error::Conflict(_)))), "execs do not wait for each other");
+            });
+        }
+
         // A pause under way: the guest may already be frozen while `paused`
         // still reads false. The exec waits for it, then sees the pause.
         engine.lock().containers.get_mut(&id).unwrap().paused = false;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
-            let freezing = engine.freezing.lock().unwrap();
+            let freezing = engine.freezing.write().unwrap();
             s.spawn(|| tx.send(engine.exec_start(&exec_id).map(|_| ())).unwrap());
             assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "the exec waits while a freeze is sent");
             assert_eq!(engine.boot_attempts.load(Ordering::SeqCst), attempts_before, "nor does it reach the VM meanwhile");
