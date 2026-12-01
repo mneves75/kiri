@@ -65,6 +65,15 @@ the same tag yourself (see `CONTRIBUTING.md`). Builds aren't byte-for-byte
 reproducible yet, so your files won't match ours bit for bit. Making the Linux
 packages reproducible is planned.
 
+## Fork source builds
+
+The fork's source tags identify code for local builds. Official downloads and
+the update feed are published by the upstream release workflow.
+
+For a macOS build, build the kernel and guest from the same tag as the host.
+Verify the app signature before replacement and use a disposable engine for
+the first container run. See [Development](docs/development.md#check-a-macos-upgrade).
+
 ## Reporting a problem
 
 If a download doesn't match its checksum or signature, or you think a release

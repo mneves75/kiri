@@ -47,6 +47,23 @@ Add `--arch arm64` to any of the three for Windows on Arm
 (`target/kiri-windows-aarch64`, `Kiri-<version>-arm64.msi`); testing it in
 a VM on a Mac is in [docs/testing-windows-arm.md](docs/testing-windows-arm.md).
 
+### Check a macOS upgrade
+
+Build the host and guest from the same revision. `cargo xtask app` copies the
+kernel and initramfs from `guest/out`. When the guest kernel inputs change, run
+`cargo xtask kernel`. Run `cargo xtask guest` before `cargo xtask app` so the
+bundled agent uses the current control and relay protocol.
+
+Use an isolated dev app and a disposable data directory for the first boot.
+Verify the bundle with `codesign --verify --deep --strict <bundle>`, then run a
+real container to exercise the guest handshake. The Docker version endpoint
+can answer before the guest boots.
+
+Before replacing a running instance, record its version and container
+inventory and retain a matching bundle and state snapshot for rollback.
+Verify the replacement daemon's version and check container recovery after it
+starts.
+
 ## Use
 
 ```sh
@@ -130,11 +147,13 @@ kiri UI ────┘
 | `crates/kiri-init` | guest PID 1, agent and container runtime |
 | `crates/kiri-proto` | host ↔ guest wire protocol (no_std, no allocation per message) |
 | `crates/kiri-image` | image references, registry client, blob store, archives |
+| [kiri-forge](https://github.com/libracoder/kiri-forge) | Forge, Kiri's own build engine (Dockerfile parser, planner, build context, COPY/ADD, layers, build driver), a separately bundled worker pinned by version and digest. It communicates with the engine over framed Unix RPC (`crates/kiri/src/daemon/buildports.rs`) |
 | `guest/kernel` | kernel config and patches |
 | `tests/e2e.sh` | ~350 checks through the real `docker` CLI, plus a leak soak (`K8S=1` adds Kubernetes) |
 | `tests/linux-host.sh` | the Linux host build, driven in a privileged container |
 | `tests/apparmor-probes.sh` | AppArmor on a Linux host: the same probes on Kiri and on Docker Engine, side by side |
 | `tests/finder-mount.sh` | the Mac's Finder mount at `~/Kiri`: covers only an empty folder or its own old mount, never your files or another mount |
+| `tests/test-data.pin` | the commit of the image builder's test data (golden vectors and recorded traffic, kept in the builder test data repository, which needs access to fetch) the tests use; `scripts/fetch-test-data.sh` fetches it into `tests/data-cache/` from the address in `KIRI_TEST_DATA_URL` or the untracked `tests/test-data.local` (CONTRIBUTING.md, "The image builder's test data") |
 | `contrib/` | systemd unit, WSL2 and Windows install scripts |
 | `installer/windows` | the Windows MSI (WiX 5): `kiri.wxs`, licence, dialog bitmaps |
 | `packaging/` | Linux `.deb` and `.rpm` (`kiri` with the docker CLI, `kiri-lite` engine only), the Homebrew plan |

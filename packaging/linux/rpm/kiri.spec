@@ -21,6 +21,9 @@ Source4:        NOTICE
 Source18:       dev.kiri.host-access.policy
 Source20:       kiri-nm.conf
 Source21:       host-access-wrapper
+%if 0%{?with_forge}
+Source22:       kiri-forge
+%endif
 %if 0%{?with_cli}
 Source5:        docker
 Source6:        docker-compose
@@ -84,6 +87,12 @@ Engine only: point any docker CLI at it with
 %install
 install -D -m 755 %{SOURCE0} %{buildroot}%{_bindir}/kiri
 install -D -m 755 %{SOURCE1} %{buildroot}%{_bindir}/kiri-init
+%if 0%{?with_forge}
+install -D -m 755 %{SOURCE22} %{buildroot}%{_bindir}/kiri-forge
+%else
+ln -sf kiri %{buildroot}%{_bindir}/kiri-forge
+%endif
+ln -sf kiri-forge %{buildroot}%{_bindir}/kfg
 install -D -m 644 %{SOURCE2} %{buildroot}%{_unitdir}/kiri.service
 install -D -m 644 %{SOURCE3} %{buildroot}%{_licensedir}/%{name}/LICENSE
 install -D -m 644 %{SOURCE4} %{buildroot}%{_licensedir}/%{name}/NOTICE
@@ -253,6 +262,8 @@ exit 0
 %license %{_licensedir}/%{name}/NOTICE
 %{_bindir}/kiri
 %{_bindir}/kiri-init
+%{_bindir}/kiri-forge
+%{_bindir}/kfg
 %{_unitdir}/kiri.service
 %{_datadir}/polkit-1/actions/dev.kiri.host-access.policy
 %dir /usr/libexec/kiri

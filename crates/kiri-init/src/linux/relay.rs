@@ -6,6 +6,8 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
+use kiri_proto::{RELAY_FRAME_HEADER, RelayFrameError, RelayFrameReader};
+
 use super::sys;
 
 /// vsock port the agent accepts forwarded connections on.
@@ -57,8 +59,13 @@ pub struct Relay {
     down: Pipe,
     pub dead: bool,
     udp: bool,
-    /// The container's bytes go to the host in frames (`FRAMED_PORT`).
-    framed: bool,
+    framing: Framing,
+}
+
+enum Framing {
+    Raw,
+    ToHost,
+    Both(RelayFrameReader),
 }
 
 pub fn listen_udp() -> io::Result<OwnedFd> {
@@ -76,7 +83,7 @@ pub fn listen_framed() -> io::Result<OwnedFd> {
 
 /// A forwarded TCP client whose replies go back framed.
 pub fn accept_framed(listener: &OwnedFd) -> Option<Relay> {
-    accept(listener).map(|r| Relay { framed: true, ..r })
+    accept(listener).map(|r| Relay { framing: Framing::ToHost, ..r })
 }
 
 pub fn accept(listener: &OwnedFd) -> Option<Relay> {
@@ -87,43 +94,52 @@ pub fn accept(listener: &OwnedFd) -> Option<Relay> {
     }
     // SAFETY: `fd` is a fresh descriptor that nothing else owns.
     let host = unsafe { OwnedFd::from_raw_fd(fd) };
-    Some(Relay { host, target: None, connected: false, header: Vec::with_capacity(6), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false })
+    Some(Relay { host, target: None, connected: false, header: Vec::with_capacity(6), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framing: Framing::Raw })
 }
 
-fn read_into(fd: RawFd, buf: &mut Vec<u8>, max: usize) -> io::Result<usize> {
+fn read_socket(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        // SAFETY: `buf` is valid and the caller keeps `fd` open.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn read_into(buf: &mut Vec<u8>, max: usize, read: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> io::Result<usize> {
     let start = buf.len();
     let room = max - start;
     if room == 0 {
         return Ok(1); // not EOF; just full
     }
     buf.resize(start + room, 0);
-    // SAFETY: reading into the spare part of a buffer we own.
-    let n = unsafe { libc::read(fd, buf[start..].as_mut_ptr().cast(), room) };
-    if n < 0 {
-        buf.truncate(start);
-        return Err(io::Error::last_os_error());
-    }
-    buf.truncate(start + n as usize);
-    Ok(n as usize)
+    let result = read(&mut buf[start..]);
+    buf.truncate(start + result.as_ref().copied().unwrap_or(0));
+    result
 }
 
 /// `read_into` as one frame for the host: `u32 len | bytes`. EOF adds the
 /// empty frame that ends the stream.
 fn read_frame_into(fd: RawFd, buf: &mut Vec<u8>, max: usize) -> io::Result<usize> {
     let start = buf.len();
-    if max <= start + 4 {
+    if max <= start + RELAY_FRAME_HEADER {
         return Ok(1); // not EOF; just full
     }
     buf.resize(max, 0);
-    // SAFETY: reading into the spare part of a buffer we own, after the frame's length.
-    let n = unsafe { libc::read(fd, buf[start + 4..].as_mut_ptr().cast(), max - start - 4) };
-    if n < 0 {
+    let payload_start = start + RELAY_FRAME_HEADER;
+    let result = read_socket(fd, &mut buf[payload_start..]);
+    if let Ok(n) = result {
+        buf[start..payload_start].copy_from_slice(&(n as u32).to_be_bytes());
+        buf.truncate(payload_start + n);
+    } else {
         buf.truncate(start);
-        return Err(io::Error::last_os_error());
     }
-    buf[start..start + 4].copy_from_slice(&(n as u32).to_be_bytes());
-    buf.truncate(start + 4 + n as usize);
-    Ok(n as usize)
+    result
 }
 
 fn write_from(fd: RawFd, buf: &mut Vec<u8>) -> io::Result<()> {
@@ -154,10 +170,11 @@ impl Relay {
             return;
         }
         if let Some(t) = &self.target {
+            let frame_header = if matches!(self.framing, Framing::Raw) { 0 } else { RELAY_FRAME_HEADER };
             let ev = if !self.connected {
                 libc::POLLOUT
             } else {
-                (if !self.down.eof && self.down.buf.len() < BUF { libc::POLLIN } else { 0 })
+                (if !self.down.eof && self.down.buf.len() + frame_header < BUF { libc::POLLIN } else { 0 })
                     | if self.up.buf.is_empty() { 0 } else { libc::POLLOUT }
             };
             out.push(libc::pollfd { fd: t.as_raw_fd(), events: ev, revents: 0 });
@@ -236,17 +253,38 @@ impl Relay {
             self.connected = true;
         }
         let host = self.host.as_raw_fd();
-        pump(host, target, &mut self.up, false)?;
-        pump(target, host, &mut self.down, self.framed)?;
+        let (up, down, shutdown_host) = match &mut self.framing {
+            Framing::Raw => (RelayRead::Raw, RelayRead::Raw, true),
+            Framing::ToHost => (RelayRead::Raw, RelayRead::Encode, true),
+            Framing::Both(reader) => (RelayRead::Decode(reader), RelayRead::Encode, false),
+        };
+        pump(host, target, &mut self.up, up, true)?;
+        pump(target, host, &mut self.down, down, shutdown_host)?;
         Ok(())
     }
 }
 
+enum RelayRead<'a> {
+    Raw,
+    Encode,
+    Decode(&'a mut RelayFrameReader),
+}
+
 /// Moves bytes from `from` to `to` through `pipe`, passing EOF on as a
-/// half-close once everything read has been written.
-fn pump(from: RawFd, to: RawFd, pipe: &mut Pipe, framed: bool) -> io::Result<()> {
+/// half-close or a frame once everything read has been written.
+fn pump(from: RawFd, to: RawFd, pipe: &mut Pipe, framing: RelayRead<'_>, shutdown: bool) -> io::Result<()> {
     if !pipe.eof && pipe.buf.len() < BUF {
-        let read = if framed { read_frame_into(from, &mut pipe.buf, BUF) } else { read_into(from, &mut pipe.buf, BUF) };
+        let read = match framing {
+            RelayRead::Raw => read_into(&mut pipe.buf, BUF, |out| read_socket(from, out)),
+            RelayRead::Encode => read_frame_into(from, &mut pipe.buf, BUF),
+            RelayRead::Decode(reader) => read_into(&mut pipe.buf, BUF, |out| {
+                reader.read(out, |out| read_socket(from, out)).map_err(|error| match error {
+                    RelayFrameError::Read(error) => error,
+                    RelayFrameError::Truncated => io::ErrorKind::UnexpectedEof.into(),
+                    RelayFrameError::Oversized => io::ErrorKind::InvalidData.into(),
+                })
+            }),
+        };
         match read {
             Ok(0) => pipe.eof = true,
             Ok(_) => {}
@@ -260,8 +298,10 @@ fn pump(from: RawFd, to: RawFd, pipe: &mut Pipe, framed: bool) -> io::Result<()>
         Err(e) => return Err(e),
     }
     if pipe.eof && pipe.buf.is_empty() && !pipe.shut {
-        // SAFETY: half-closing a socket we own.
-        unsafe { libc::shutdown(to, libc::SHUT_WR) };
+        if shutdown {
+            // SAFETY: half-closing a socket we own.
+            unsafe { libc::shutdown(to, libc::SHUT_WR) };
+        }
         pipe.shut = true;
     }
     Ok(())
@@ -271,7 +311,7 @@ fn pump(from: RawFd, to: RawFd, pipe: &mut Pipe, framed: bool) -> io::Result<()>
 /// socket buffer drops datagrams, as UDP may.
 fn udp_step(host: RawFd, target: RawFd, up: &mut Pipe, down: &mut Pipe) -> io::Result<()> {
     if !up.eof && up.buf.len() < BUF {
-        match read_into(host, &mut up.buf, BUF) {
+        match read_into(&mut up.buf, BUF, |out| read_socket(host, out)) {
             Ok(0) => up.eof = true,
             Ok(_) => {}
             Err(e) if would_block(&e) => {}
@@ -280,6 +320,13 @@ fn udp_step(host: RawFd, target: RawFd, up: &mut Pipe, down: &mut Pipe) -> io::R
     }
     while up.buf.len() >= 2 {
         let len = u16::from_be_bytes([up.buf[0], up.buf[1]]) as usize;
+        // A frame that can never fit the buffer would stop the relay for
+        // good: it ends the session instead.
+        if 2 + len > BUF {
+            up.shut = true;
+            down.shut = true;
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "a datagram frame longer than the relay's buffer"));
+        }
         if up.buf.len() < 2 + len {
             break;
         }
@@ -506,7 +553,7 @@ pub fn accept_egress_with(
         down: Pipe::new(),
         dead: false,
         udp: false,
-        framed: false,
+        framing: Framing::Both(RelayFrameReader::default()),
     })
 }
 
@@ -548,7 +595,7 @@ pub fn accept_host_bound(listener: &OwnedFd, host_addr: [u8; 4], relay_port: u16
         down: Pipe::new(),
         dead: false,
         udp: false,
-        framed: false,
+        framing: Framing::Both(RelayFrameReader::default()),
     })
 }
 
@@ -598,7 +645,7 @@ fn dial_host(port: u32) -> io::Result<OwnedFd> {
 impl Relay {
     /// A relay that only exists to close `fd` on the next sweep.
     fn dead_one(fd: OwnedFd) -> Relay {
-        Relay { host: fd, target: None, connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: true, udp: false, framed: false }
+        Relay { host: fd, target: None, connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: true, udp: false, framing: Framing::Raw }
     }
 }
 
@@ -705,7 +752,7 @@ pub fn accept_ssh_agent(listener: &OwnedFd) -> Option<Relay> {
     if sys::set_nonblocking(host.as_raw_fd()).is_err() {
         return Some(Relay::dead_one(client));
     }
-    Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false })
+    Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framing: Framing::Both(RelayFrameReader::default()) })
 }
 
 /// The engine's own API, for containers that mount the docker socket
@@ -749,7 +796,7 @@ pub fn accept_engine(listener: &OwnedFd) -> Option<Relay> {
     if sys::set_nonblocking(host.as_raw_fd()).is_err() {
         return Some(Relay::dead_one(client));
     }
-    Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false })
+    Some(Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framing: Framing::Raw })
 }
 
 #[cfg(test)]
@@ -1061,5 +1108,35 @@ mod tests {
         let mut status: libc::c_int = 0;
         assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "child failed with status {status}");
+    }
+
+    /// A datagram frame whose length can never fit the relay's buffer ends
+    /// the session with an error; before, the relay waited for it for good.
+    #[test]
+    fn a_datagram_frame_too_long_for_the_buffer_ends_the_relay() {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors socketpair writes.
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0, fds.as_mut_ptr()) }, 0);
+        // SAFETY: socketpair succeeded, so both are fresh and ours.
+        let (host, peer) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let mut frame = vec![0xffu8, 0xff];
+        frame.resize(super::BUF + 8, 0);
+        // SAFETY: writing a local buffer to a socket we own.
+        let n = unsafe { libc::write(peer.as_raw_fd(), frame.as_ptr().cast(), frame.len()) };
+        assert!(n > super::BUF as isize / 2, "{n}");
+        let mut t = [0; 2];
+        // SAFETY: as above, a datagram pair for the relay's target side.
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK, 0, t.as_mut_ptr()) }, 0);
+        // SAFETY: socketpair succeeded, so both are fresh and ours.
+        let (target, _far) = unsafe { (OwnedFd::from_raw_fd(t[0]), OwnedFd::from_raw_fd(t[1])) };
+        let (mut up, mut down) = (super::Pipe::new(), super::Pipe::new());
+        let mut ended = false;
+        for _ in 0..8 {
+            if super::udp_step(host.as_raw_fd(), target.as_raw_fd(), &mut up, &mut down).is_err() {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended && up.shut && down.shut, "the relay waits for a frame that cannot fit");
     }
 }

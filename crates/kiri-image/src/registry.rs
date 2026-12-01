@@ -411,6 +411,11 @@ pub fn set_proxy_source(f: ProxySource) {
     let _ = PROXY_SOURCE.set(f);
 }
 
+/// Whether a daemon [`ProxySource`] has been installed for this process.
+pub fn has_proxy_source() -> bool {
+    PROXY_SOURCE.get().is_some()
+}
+
 /// Where the program reads daemon.json's registry settings
 /// (`insecure-registries`, `registry-mirrors`), installed once at startup as
 /// the proxy source is. Without one (the CLI's own pulls, tests) there are
@@ -423,9 +428,12 @@ pub fn set_config_source(f: ConfigSource) {
     let _ = CONFIG_SOURCE.set(f);
 }
 
-type ProxyChoice = Option<Option<(String, Vec<String>)>>;
+pub type ProxyChoice = Option<Option<(String, Vec<String>)>>;
 
-fn proxy(chosen: ProxyChoice) -> Option<Option<ureq::Proxy>> {
+/// Converts a [`ProxyChoice`] (`None`: leave `ureq` environment defaults;
+/// `Some(None)`: disable proxy; `Some(Some((url, skip)))`: explicit proxy with
+/// `no_proxy` bypass rules) into `ureq`'s proxy configuration.
+pub fn ureq_proxy(chosen: ProxyChoice) -> Option<Option<ureq::Proxy>> {
     let Some((url, skip)) = chosen? else { return Some(None) };
     let parsed = ureq::Proxy::new(&url).ok()?;
     let mut b = ureq::Proxy::builder(parsed.protocol()).host(parsed.host()).port(parsed.port());
@@ -435,10 +443,92 @@ fn proxy(chosen: ProxyChoice) -> Option<Option<ureq::Proxy>> {
     if let Some(p) = parsed.password() {
         b = b.password(p);
     }
-    for s in &skip {
+    for s in skip.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
         b = b.no_proxy(s);
     }
     b.build().ok().map(Some)
+}
+
+/// Whether `url` matches any `no_proxy` entry in `skip`, supporting exact
+/// hosts, `*.domain` and `.domain` suffixes, IPv6 bracketed literals, `*`, and
+/// `host:port` rules (which `ureq::Proxy` does not match on its own because
+/// `Uri::host()` omits the port).
+pub fn no_proxy_matches_url(url: &str, skip: &[String]) -> bool {
+    let Some((_, url_host, url_port)) = origin_of(url) else { return false };
+    for raw in skip {
+        let entry = raw.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        let Ok(want_port) = named_port(&entry) else { continue };
+        if let Some(p) = want_port
+            && p != url_port
+        {
+            continue;
+        }
+        let pat_raw = without_port(&entry);
+        let pat = crate::config::canonical(pat_raw).unwrap_or_else(|| pat_raw.to_owned());
+        if pat == url_host {
+            return true;
+        }
+        if let Some(suf) = pat.strip_prefix("*.").or_else(|| pat.strip_prefix('.'))
+            && !suf.is_empty()
+            && url_host.len() > suf.len() + 1
+            && url_host.ends_with(suf)
+            && url_host.as_bytes()[url_host.len() - suf.len() - 1] == b'.'
+        {
+            return true;
+        }
+        if let Some(pre) = pat.strip_suffix('*')
+            && !pre.is_empty()
+            && url_host.starts_with(pre)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Like [`ureq_proxy`], additionally bypassing the proxy when `url` matches a
+/// `no_proxy` rule (including `host:port` entries, or `NO_PROXY` from the
+/// environment when `chosen` is `None`).
+pub fn ureq_proxy_for_url(chosen: ProxyChoice, url: &str) -> Option<Option<ureq::Proxy>> {
+    match chosen {
+        None => {
+            let env_skip = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).ok();
+            if let Some(raw) = env_skip {
+                let list: Vec<String> = raw.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
+                if no_proxy_matches_url(url, &list) {
+                    return Some(None);
+                }
+            }
+            None
+        }
+        Some(None) => Some(None),
+        Some(Some((proxy_url, skip))) => {
+            if no_proxy_matches_url(url, &skip) {
+                Some(None)
+            } else {
+                ureq_proxy(Some(Some((proxy_url, skip))))
+            }
+        }
+    }
+}
+
+/// Uses the daemon proxy choice when present and checks environment bypass
+/// rules when the transport uses the environment's proxy defaults.
+pub fn configured_proxy_for_url(url: &str) -> Option<Option<ureq::Proxy>> {
+    ureq_proxy_for_url(PROXY_SOURCE.get().and_then(|f| f()), url)
+}
+
+fn request_proxy(req: ureq::RequestBuilder<ureq::typestate::WithoutBody>, url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    match configured_proxy_for_url(url) {
+        Some(proxy) => req.config().proxy(proxy).build(),
+        None => req,
+    }
 }
 
 /// The `host[:port]` a URL names, lowercase.
@@ -490,10 +580,15 @@ fn has_scheme(s: &str) -> bool {
 /// of `from`, `/x` its origin, `x` its directory; `from`'s own query and
 /// fragment are not part of that directory.
 fn joined(from: &str, location: &str) -> String {
+    let location = location.split('#').next().unwrap_or(location);
     if has_scheme(location) {
         return location.to_owned();
     }
-    let from = from.split(['?', '#']).next().unwrap_or(from);
+    let from = from.split('#').next().unwrap_or(from);
+    if location.is_empty() {
+        return from.to_owned();
+    }
+    let from = from.split('?').next().unwrap_or(from);
     let origin_end = from.find("://").map_or(0, |i| i + 3);
     let scheme = &from[..origin_end];
     if let Some(rest) = location.strip_prefix("//") {
@@ -505,11 +600,67 @@ fn joined(from: &str, location: &str) -> String {
     } else if location.starts_with('?') {
         format!("{from}{location}")
     } else {
-        match from.rfind('/').filter(|&i| i >= origin.len()) {
-            Some(i) => format!("{}{location}", &from[..=i]),
-            None => format!("{origin}/{location}"),
+        let dir = from.rfind('/').filter(|&i| i >= origin.len()).map_or("", |i| &from[origin.len() + 1..i + 1]);
+        let (path, query) = location.split_once('?').map_or((location, None), |(p, q)| (p, Some(q)));
+        let mut segments = Vec::new();
+        for segment in dir.split_terminator('/').chain(path.split('/')) {
+            match segment {
+                "." => {}
+                ".." => { segments.pop(); }
+                _ => segments.push(segment),
+            }
         }
+        let mut next = format!("{origin}/{}", segments.join("/"));
+        if (path.ends_with("/.") || path.ends_with("/..")) && !next.ends_with('/') {
+            next.push('/');
+        }
+        if let Some(query) = query {
+            next.push('?');
+            next.push_str(query);
+        }
+        next
     }
+}
+
+fn redirect_url(from: &str, location: &str) -> Result<String, ureq::Error> {
+    let next = joined(from, location);
+    let origin = origin_of(&next).ok_or(ureq::Error::RedirectFailed)?;
+    let mut uri = next.parse::<ureq::http::Uri>().map_err(|_| ureq::Error::RedirectFailed)?;
+    if Some(origin) != origin_of(from) {
+        let mut parts = uri.into_parts();
+        if let Some((_, host)) = parts.authority.as_ref().and_then(|a| a.as_str().rsplit_once('@')) {
+            parts.authority = Some(host.parse().map_err(|_| ureq::Error::RedirectFailed)?);
+        }
+        uri = ureq::http::Uri::from_parts(parts).map_err(|_| ureq::Error::RedirectFailed)?;
+    }
+    Ok(uri.to_string())
+}
+
+/// Follows GET redirects with a fresh request so the caller can choose that
+/// target's proxy and access policy. The caller's agent must disable redirects.
+/// The state returned with the final response belongs to its request.
+pub fn get_following_redirects<T>(
+    url: &str,
+    max_redirects: u32,
+    mut get: impl FnMut(&str) -> Result<(ureq::http::Response<ureq::Body>, T), ureq::Error>,
+) -> Result<(ureq::http::Response<ureq::Body>, T), ureq::Error> {
+    let mut url = url.to_owned();
+    for hop in 0..=max_redirects {
+        let (resp, state) = get(&url)?;
+        let status = resp.status();
+        if !status.is_redirection() || status == ureq::http::StatusCode::NOT_MODIFIED {
+            return Ok((resp, state));
+        }
+        if hop == max_redirects {
+            return Err(ureq::Error::TooManyRedirects);
+        }
+        let location = resp.headers().get(ureq::http::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty())
+            .ok_or(ureq::Error::RedirectFailed)?;
+        url = redirect_url(&url, location)?;
+    }
+    Err(ureq::Error::TooManyRedirects)
 }
 
 /// Where a response finally came from, set by [`Client::get_following`]
@@ -617,7 +768,7 @@ fn cached_agent(slot: &Mutex<Option<(ProxyChoice, u64, ureq::Agent)>>, insecure:
     } else {
         cfg = cfg.tls_config(crate::tls_config(&crate::roots::trusted()));
     }
-    if let Some(p) = proxy(chosen.clone()) {
+    if let Some(p) = ureq_proxy(chosen.clone()) {
         cfg = cfg.proxy(p);
     }
     // Happy Eyeballs rather than ureq's one address after another, so an
@@ -1087,13 +1238,30 @@ impl Client {
         progress: &(dyn Fn(Progress) + Sync),
         cancel: &Cancel,
     ) -> Result<Image, Error> {
+        self.pull_tee(store, reference, platform, progress, cancel, None)
+    }
+
+    /// [`Client::pull_with`], each layer's blob also given to `tee` as it
+    /// downloads (see [`LayerTee`]). The sinks are settled once the image's
+    /// config is in and every blob checked, in parallel; the pull returns
+    /// when they are.
+    pub fn pull_tee(
+        &self,
+        store: &Store,
+        reference: &Reference,
+        platform: &Platform,
+        progress: &(dyn Fn(Progress) + Sync),
+        cancel: &Cancel,
+        tee: Option<&dyn LayerTee>,
+    ) -> Result<Image, Error> {
         let targets = self.targets(reference);
-        self.pull_from(store, reference, &targets, platform, progress, cancel)
+        self.pull_from_tee(store, reference, &targets, platform, progress, cancel, tee)
     }
 
     /// [`Client::pull_with`] over an explicit list of references: the first
     /// that resolves the image is where its layers come from. `name` is the
     /// reference the image is recorded as.
+    #[cfg(test)]
     fn pull_from(
         &self,
         store: &Store,
@@ -1102,6 +1270,20 @@ impl Client {
         platform: &Platform,
         progress: &(dyn Fn(Progress) + Sync),
         cancel: &Cancel,
+    ) -> Result<Image, Error> {
+        self.pull_from_tee(store, name, targets, platform, progress, cancel, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pull_from_tee(
+        &self,
+        store: &Store,
+        name: &Reference,
+        targets: &[(Reference, Option<&'static str>)],
+        platform: &Platform,
+        progress: &(dyn Fn(Progress) + Sync),
+        cancel: &Cancel,
+        tee: Option<&dyn LayerTee>,
     ) -> Result<Image, Error> {
         let _on = cancel.enter();
         let mut last: Option<Error> = None;
@@ -1118,7 +1300,7 @@ impl Client {
             // A mirror that fails anywhere in the pull (no manifest, a layer
             // missing or wrong, an image for another platform) hands it to
             // the next, and Docker Hub last.
-            let pulled = client.resolve(target, platform, cancel).and_then(|r| client.download_layers(store, name, &r, platform, progress, cancel));
+            let pulled = client.resolve(target, platform, cancel).and_then(|r| client.download_layers(store, name, &r, platform, progress, cancel, tee));
             match pulled {
                 Ok(image) => {
                     if mirror {
@@ -1195,6 +1377,7 @@ impl Client {
     /// The second half of a pull: the config and layers of `resolved`,
     /// downloaded from the registry that resolved it, and recorded under
     /// `name`, the reference the user asked for.
+    #[allow(clippy::too_many_arguments)]
     fn download_layers(
         &self,
         store: &Store,
@@ -1203,6 +1386,7 @@ impl Client {
         platform: &Platform,
         progress: &(dyn Fn(Progress) + Sync),
         cancel: &Cancel,
+        tee: Option<&dyn LayerTee>,
     ) -> Result<Image, Error> {
         let Resolved { target, index_digest, index_bytes, digest, manifest, manifest_bytes, media_type } = resolved;
         let (Some(config), Some(layers)) = (manifest.config.as_ref(), manifest.layers.as_ref()) else {
@@ -1226,6 +1410,7 @@ impl Client {
         // records the image, so a concurrent tag replacement or removal of
         // another image sharing a blob cannot delete it mid-pull.
         let pins: Mutex<Vec<Pin>> = Mutex::new(Vec::new());
+        let sinks: Mutex<Vec<(String, Box<dyn LayerSink>)>> = Mutex::new(Vec::new());
         // Newly downloaded blobs in this pull, cleaned up if `diff_ids` or
         // `put_image` rejects the image (unless cancelled).
         let fetched: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -1297,9 +1482,13 @@ impl Client {
                             // what tells a longer body from the end), and
                             // exactly that.
                             let on_bytes = |got| progress(Progress::Downloading { digest: layer.digest.clone(), got, size: layer.size });
-                            match self.download_with(store, target, &layer.digest, layer.size.saturating_add(1), Some(layer.size), &on_bytes, cancel) {
+                            let mut sink = tee.and_then(|t| t.open(layer));
+                            match self.download_tee(store, target, &layer.digest, layer.size.saturating_add(1), Some(layer.size), &on_bytes, cancel, &mut sink) {
                                 Ok((bytes, pin)) => {
                                     pins.lock().unwrap_or_else(|e| e.into_inner()).push(pin);
+                                    if let Some(s) = sink {
+                                        sinks.lock().unwrap_or_else(|e| e.into_inner()).push((layer.digest.clone(), s));
+                                    }
                                     fetched.lock().unwrap_or_else(|e| e.into_inner()).push(layer.digest.clone());
                                     (false, Ok(bytes))
                                 }
@@ -1352,6 +1541,18 @@ impl Client {
         if let Err(e) = store.check_diff_ids_with(&raw, &layers, &|| cancel.is_cancelled()) {
             return Err(cleanup(&mut pins, &fetched, e.into()));
         }
+        // Each layer unpacked on the way is kept only with the config's
+        // diff_id; one the config does not name is given up.
+        let diff_ids = cfg.rootfs.as_ref().and_then(|r| r.diff_ids.clone()).unwrap_or_default();
+        let sinks = sinks.into_inner().unwrap_or_else(|e| e.into_inner());
+        std::thread::scope(|s| {
+            for (digest, sink) in sinks {
+                let named = layers.iter().position(|l| l.digest == digest).and_then(|i| diff_ids.get(i)).filter(|_| diff_ids.len() == layers.len());
+                if let Some(diff_id) = named {
+                    s.spawn(move || sink.finish(diff_id));
+                }
+            }
+        });
 
         let run = cfg.config.unwrap_or_default();
         let image = Image {
@@ -1396,6 +1597,7 @@ impl Client {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
+            store.sync_blobs()?;
             store.put_image(image.clone())?;
             Ok(())
         })();
@@ -1473,6 +1675,24 @@ impl Client {
     /// stops (removing what it wrote) once `cancel` is.
     #[allow(clippy::too_many_arguments)]
     fn download_with(&self, store: &Store, r: &Reference, digest: &str, max: u64, want: Option<u64>, on_bytes: &dyn Fn(u64), cancel: &Cancel) -> Result<(u64, Pin), Error> {
+        self.download_tee(store, r, digest, max, want, on_bytes, cancel, &mut None)
+    }
+
+    /// [`Client::download_with`], every byte also written to `sink` while it
+    /// takes them. A sink that fails, or a blob that has to start over, is
+    /// dropped (it gives up) and the download goes on without it.
+    #[allow(clippy::too_many_arguments)]
+    fn download_tee(
+        &self,
+        store: &Store,
+        r: &Reference,
+        digest: &str,
+        max: u64,
+        want: Option<u64>,
+        on_bytes: &dyn Fn(u64),
+        cancel: &Cancel,
+        sink: &mut Option<Box<dyn LayerSink>>,
+    ) -> Result<(u64, Pin), Error> {
         // A declared size bounds the read too: one byte over it is enough
         // to tell a longer body from the end.
         let max = want.map_or(max, |w| w.saturating_add(1).min(max));
@@ -1492,6 +1712,7 @@ impl Client {
                     // The whole blob again: start over.
                     out = store.blob_writer(digest)?;
                     (got, told) = (0, 0);
+                    *sink = None;
                 }
                 let mut body = resp.body_mut().with_config().limit(max.saturating_sub(got)).reader();
                 loop {
@@ -1504,6 +1725,9 @@ impl Client {
                         return Ok(());
                     }
                     out.write_all(&buf[..n])?;
+                    if sink.as_mut().is_some_and(|s| s.write_all(&buf[..n]).is_err()) {
+                        *sink = None;
+                    }
                     got += n as u64;
                     if got - told >= 512 * 1024 {
                         on_bytes(got);
@@ -1567,7 +1791,7 @@ impl Client {
         if location.trim().is_empty() {
             return Err(ureq::Error::Io(io::Error::other(format!("{current} redirects without a Location"))));
         }
-        let next = joined(current, location);
+        let next = redirect_url(current, location)?;
         let refuse = |why: &str| ureq::Error::Io(io::Error::other(format!("{current} redirects to {next}: {why}")));
         if !(is_https(&next) || next.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))) {
             return Err(refuse("not an http or https address"));
@@ -1599,14 +1823,17 @@ impl Client {
         let mut keep_auth = true;
         for hop in 0..10 {
             let agent = self.agent_for_hop(&url, owner);
-            let mut req = if head { agent.head(&url) } else { agent.get(&url) };
+            let req = if head { agent.head(&url) } else { agent.get(&url) };
+            let mut req = request_proxy(req, &url);
             if hop == 0 {
                 for (k, v) in query {
                     req = req.query(*k, *v);
                 }
             }
             for (k, v) in headers {
-                req = req.header(*k, v);
+                if keep_auth || !["authorization", "cookie", "proxy-authorization"].iter().any(|name| k.eq_ignore_ascii_case(name)) {
+                    req = req.header(*k, v);
+                }
             }
             if let Some(a) = auth.filter(|_| keep_auth) {
                 req = req.header("Authorization", a);
@@ -1738,7 +1965,7 @@ impl Client {
     /// `docker search`, against Docker Hub's search API.
     pub fn search(&self, term: &str, limit: u32) -> Result<Vec<serde_json::Value>, Error> {
         let url = "https://index.docker.io/v1/search";
-        let mut resp = self.agent.get(url).query("q", term).query("n", limit.to_string()).config().max_redirects(5).https_only(true).build().call()?;
+        let mut resp = self.hub_get(url, &[("q", term), ("n", &limit.to_string())])?;
         if resp.status().as_u16() != 200 {
             return Err(Error::Status { url: url.to_owned(), status: resp.status().as_u16(), body: String::new() });
         }
@@ -1752,12 +1979,24 @@ impl Client {
     pub fn hub_tags(&self, repo: &str, limit: u32) -> Result<Vec<String>, Error> {
         let repo = validate_hub_repo(repo)?;
         let url = format!("https://hub.docker.com/v2/repositories/{repo}/tags");
-        let mut resp = self.agent.get(&url).query("page_size", limit.to_string()).query("ordering", "last_updated").config().max_redirects(5).https_only(true).build().call()?;
+        let mut resp = self.hub_get(&url, &[("page_size", &limit.to_string()), ("ordering", "last_updated")])?;
         if resp.status().as_u16() != 200 {
             return Err(Error::Status { url, status: resp.status().as_u16(), body: String::new() });
         }
         let body: serde_json::Value = serde_json::from_slice(&resp.body_mut().with_config().limit(4 << 20).read_to_vec()?).map_err(|e| Error::Http(e.to_string()))?;
         Ok(body["results"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect())
+    }
+
+    fn hub_get(&self, url: &str, query: &[(&str, &str)]) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        let mut first_query = Some(query);
+        let (resp, ()) = get_following_redirects(url, 5, |hop| {
+            let mut req = request_proxy(self.agent.get(hop), hop);
+            for &(key, value) in first_query.take().unwrap_or_default() {
+                req = req.query(key, value);
+            }
+            req.config().https_only(true).max_redirects(0).build().call().map(|resp| (resp, ()))
+        })?;
+        Ok(resp)
     }
 
     /// A repository's tags from the registry itself (`/v2/<repo>/tags/list`),
@@ -1865,10 +2104,17 @@ impl Client {
         // Every blob held until the manifest is up: the image removed
         // meanwhile must not take a blob away mid-push.
         let _held = crate::archive::hold(store, std::slice::from_ref(image))?;
-        let config_size = std::fs::metadata(store.blob_path(&image.config_digest)?)?.len();
-        let blobs: Vec<(String, u64)> =
-            image.layers.iter().map(|l| (l.digest.clone(), l.size)).chain(std::iter::once((image.config_digest.clone(), config_size))).collect();
-        for (digest, size) in &blobs {
+        let config_path = store.verified_blob_path(&image.config_digest)?;
+        let config_size = std::fs::metadata(&config_path)?.len();
+        // Layers go out as BuildKit pushes them: plain-tar ones gzipped
+        // (compress.rs); the temporary copies go when `out` does.
+        let out: Vec<crate::compress::Outgoing> = image.layers.iter().map(|l| crate::compress::outgoing(store, l)).collect::<io::Result<_>>()?;
+        let blobs: Vec<(String, u64, std::path::PathBuf)> = out
+            .iter()
+            .map(|o| (o.layer.digest.clone(), o.layer.size, o.path.clone()))
+            .chain(std::iter::once((image.config_digest.clone(), config_size, config_path)))
+            .collect();
+        for (digest, size, path) in &blobs {
             let url = format!("{base}/v2/{repo}/blobs/{digest}");
             let owner = url_host(&url).unwrap_or_default();
             // Redirects (to where the registry keeps the blob) are followed
@@ -1904,9 +2150,8 @@ impl Client {
             if !own_origin && is_https(&start_url) && !is_https(&put_url) && !url_host(&put_url).is_some_and(|h| self.unverified_ok(&h, &owner)) {
                 return Err(Error::Http(format!("{start_url} sent the upload to {put_url}: https to http, to a host not listed in insecure-registries")));
             }
-            let path = store.blob_path(digest)?;
             let put = self.authed(target, "pull,push", |auth| {
-                let mut f = std::fs::File::open(&path).map_err(ureq::Error::Io)?;
+                let mut f = std::fs::File::open(path).map_err(ureq::Error::Io)?;
                 let mut req = self.agent_for_hop(&put_url, &owner).put(&put_url).header("Content-Type", "application/octet-stream").header("Content-Length", &size.to_string());
                 if let Some(a) = auth.filter(|_| own_origin) {
                     req = req.header("Authorization", a);
@@ -1920,7 +2165,7 @@ impl Client {
             "schemaVersion": 2,
             "mediaType": OCI_MANIFEST,
             "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": image.config_digest, "size": config_size},
-            "layers": image.layers.iter().map(|l| serde_json::json!({"mediaType": oci_layer_type(&l.media_type), "digest": l.digest, "size": l.size})).collect::<Vec<_>>(),
+            "layers": out.iter().map(|o| serde_json::json!({"mediaType": oci_layer_type(&o.layer.media_type), "digest": o.layer.digest, "size": o.layer.size})).collect::<Vec<_>>(),
         });
         let bytes = serde_json::to_vec(&manifest).map_err(|e| Error::Manifest(e.to_string()))?;
         let url = format!("{base}/v2/{repo}/manifests/{}", target.reference);
@@ -2052,6 +2297,29 @@ struct ImageConfig {
     config: Option<ContainerConfig>,
     os: Option<String>,
     architecture: Option<String>,
+    rootfs: Option<RootFs>,
+}
+
+#[derive(Deserialize, Default)]
+struct RootFs {
+    diff_ids: Option<Vec<String>>,
+}
+
+/// Where a pull also sends each layer's blob as it arrives: an engine that
+/// unpacks layers during the pull rather than at their first use, so the
+/// unpack overlaps the download instead of following it.
+pub trait LayerTee: Sync {
+    /// A sink for this layer's bytes; None to leave this one to its first use.
+    fn open(&self, layer: &Layer) -> Option<Box<dyn LayerSink>>;
+}
+
+/// One layer's bytes on their way to an unpack. Dropped without
+/// [`LayerSink::finish`] (the pull failed, or the blob had to start over),
+/// it gives up and nothing of it is kept.
+pub trait LayerSink: Write + Send {
+    /// Every byte of the blob was given and checked; `diff_id` is the one
+    /// the image's config names for it, which the unpacked tar must have.
+    fn finish(self: Box<Self>, diff_id: &str);
 }
 
 #[derive(Deserialize, Default)]
@@ -2399,7 +2667,7 @@ mod tests {
     fn tokens_are_used_a_little_less_long_than_they_last() {
         assert_eq!(token_lifetime(Duration::from_secs(300)), Duration::from_secs(270));
         assert_eq!(token_lifetime(Duration::from_secs(60)), Duration::from_secs(54));
-        // A hostile expires_in is clamped, and remembering it cannot panic.
+        // An out-of-range expires_in is clamped, and remembering it cannot panic.
         assert_eq!(token_lifetime(Duration::from_secs(u64::MAX)), Duration::from_secs(3240));
         assert_eq!(token_lifetime(Duration::MAX), Duration::from_secs(3240));
         Client::remember_token("sec-test".into(), "Bearer x".into(), Duration::from_secs(u64::MAX));
@@ -2747,6 +3015,106 @@ mod tests {
         (data, digest)
     }
 
+    /// A registry on loopback that takes pushes: every blob 404s on HEAD,
+    /// uploads are one POST and one PUT. Returns the blobs and the manifest
+    /// it got.
+    /// Blobs by digest, and the manifest, as a push sent them.
+    type Pushed = (HashMap<String, Vec<u8>>, Vec<u8>);
+
+    fn push_server_with_manifest() -> (String, std::thread::JoinHandle<Pushed>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let served = std::thread::spawn(move || {
+            let mut blobs = HashMap::new();
+            let mut manifest = Vec::new();
+            'conns: for c in listener.incoming() {
+                let c = c.unwrap();
+                // A TLS handshake on this plain-HTTP port is refused at once.
+                let mut first = [0u8; 1];
+                if c.peek(&mut first).unwrap_or(0) == 1 && first[0] == 0x16 {
+                    let _ = std::io::Write::write_all(&mut &c, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+                let mut c = std::io::BufReader::new(c);
+                loop {
+                    let mut head = String::new();
+                    let mut line = String::new();
+                    while line != "\r\n" {
+                        line.clear();
+                        if std::io::BufRead::read_line(&mut c, &mut line).unwrap_or(0) == 0 {
+                            continue 'conns;
+                        }
+                        head.push_str(&line);
+                    }
+                    let first = head.lines().next().unwrap_or_default().to_owned();
+                    if first.starts_with("QUIT") {
+                        break 'conns;
+                    }
+                    let len: usize = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length: ").map(|v| v.trim().parse().unwrap())).unwrap_or(0);
+                    let mut body = vec![0u8; len];
+                    c.read_exact(&mut body).unwrap();
+                    let path = first.split(' ').nth(1).unwrap_or_default().to_owned();
+                    // The scheme probe goes through another agent: its
+                    // connection ends here, so the next one is served.
+                    if first.starts_with("GET /v2/ ") {
+                        let _ = c.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                        continue 'conns;
+                    }
+                    let reply = if first.starts_with("HEAD") {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_owned()
+                    } else if first.starts_with("POST") {
+                        "HTTP/1.1 202 Accepted\r\nLocation: /v2/t/blobs/uploads/1\r\nContent-Length: 0\r\n\r\n".to_owned()
+                    } else if path.contains("/manifests/") {
+                        manifest = body;
+                        "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_owned()
+                    } else {
+                        let digest = path.split("digest=").nth(1).unwrap_or_default().to_owned();
+                        blobs.insert(digest, body);
+                        "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_owned()
+                    };
+                    c.get_mut().write_all(reply.as_bytes()).unwrap();
+                }
+            }
+            (blobs, manifest)
+        });
+        (host, served)
+    }
+
+    /// A layer kept as a plain tar (built here) is pushed gzipped under the
+    /// gzip media type, as BuildKit pushes it.
+    #[test]
+    fn push_sends_plain_tar_layers_gzipped() {
+        let root = std::env::temp_dir().join(format!("kiri-push-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        store.use_native_checks();
+        let put = |bytes: &[u8]| {
+            let mut w = store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let tar: Vec<u8> = (0..20000).flat_map(|i| format!("line {i}\n").into_bytes()).chain(std::iter::repeat_n(0, 1024)).collect();
+        let (layer, size) = put(&tar);
+        let config = serde_json::json!({"os": "linux", "architecture": "amd64", "config": {}});
+        let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
+        let image = crate::archive::from_config("built:1".into(), &cfg, &config, vec![Layer { digest: layer.clone(), size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }]);
+        let (host, served) = push_server_with_manifest();
+        let target = Reference::parse(&format!("{host}/t:1")).unwrap();
+        test_client().push(&store, &image, &target, &|_| {}).unwrap();
+        quit(&host);
+        let (blobs, manifest) = served.join().unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+        let l = &manifest["layers"][0];
+        assert_eq!(l["mediaType"], "application/vnd.oci.image.layer.v1.tar+gzip");
+        let sent = &blobs[l["digest"].as_str().unwrap()];
+        assert_eq!(sha256_digest(sent), l["digest"].as_str().unwrap());
+        assert_eq!(l["size"].as_u64().unwrap(), sent.len() as u64);
+        assert_eq!(sent[..10], [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
+        assert!(sent.len() < tar.len() / 4);
+        assert!(!blobs.contains_key(&layer), "the plain tar was pushed");
+        assert_eq!(std::fs::read_dir(root.join("tmp")).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_stalled_blob_resumes_where_it_stopped() {
         let (data, digest) = blob();
@@ -2801,6 +3169,89 @@ mod tests {
         let seen = served.join().unwrap();
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0], 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A sink that keeps what it is given, and says when it was dropped.
+    struct Kept {
+        bytes: std::sync::Arc<Mutex<Vec<u8>>>,
+        dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Write for Kept {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.bytes.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl LayerSink for Kept {
+        fn finish(self: Box<Self>, _: &str) {}
+    }
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            self.dropped.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The unpack on the way gets every byte, once, in order, even when the
+    /// download resumes part way (a `Range` request).
+    #[test]
+    fn a_tee_gets_the_whole_blob_across_a_resume() {
+        let (data, digest) = blob();
+        let half = data.len() / 2;
+        let body = data.clone();
+        let (host, served) = blob_server(move |from, c| {
+            if from == 0 {
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                let _ = c.write_all(&body[..half]);
+                let _ = c.shutdown(std::net::Shutdown::Both);
+            } else {
+                let rest = &body[from as usize..];
+                let _ = write!(c, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\n\r\n", rest.len(), body.len() - 1, body.len());
+                let _ = c.write_all(rest);
+            }
+        });
+        let root = std::env::temp_dir().join(format!("kiri-tee-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let r = Reference::parse(&format!("{host}/test/blob:1")).unwrap();
+        let (bytes, dropped) = (std::sync::Arc::new(Mutex::new(Vec::new())), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let mut sink: Option<Box<dyn LayerSink>> = Some(Box::new(Kept { bytes: bytes.clone(), dropped: dropped.clone() }));
+        test_client().download_tee(&store, &r, &digest, u64::MAX, None, &|_| {}, &Cancel::new(), &mut sink).unwrap();
+        assert!(sink.is_some(), "kept for its finish");
+        assert_eq!(*bytes.lock().unwrap(), data);
+        quit(&host);
+        let _ = served.join();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A blob that has to start over (no ranges) gives up its tee: it would
+    /// otherwise get the first bytes twice.
+    #[test]
+    fn a_tee_is_dropped_when_the_blob_starts_over() {
+        let (data, digest) = blob();
+        let body = data.clone();
+        let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (host, served) = blob_server(move |_, c| {
+            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            if tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                let _ = c.write_all(&body[..body.len() / 3]);
+                let _ = c.shutdown(std::net::Shutdown::Both);
+            } else {
+                let _ = c.write_all(&body);
+            }
+        });
+        let root = std::env::temp_dir().join(format!("kiri-tee-over-test-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let r = Reference::parse(&format!("{host}/test/blob:1")).unwrap();
+        let (bytes, dropped) = (std::sync::Arc::new(Mutex::new(Vec::new())), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let mut sink: Option<Box<dyn LayerSink>> = Some(Box::new(Kept { bytes, dropped: dropped.clone() }));
+        assert_eq!(test_client().download_tee(&store, &r, &digest, u64::MAX, None, &|_| {}, &Cancel::new(), &mut sink).unwrap().0, data.len() as u64);
+        assert!(sink.is_none() && dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(store.has_blob(&digest, data.len() as u64), "the pull itself goes on");
+        quit(&host);
+        let _ = served.join();
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3360,6 +3811,46 @@ mod tests {
         assert_eq!(joined("https://r.lan:5000/v2/a/up?next=/x/y", "z"), "https://r.lan:5000/v2/a/z");
         assert_eq!(joined("https://r.lan:5000/v2/a/up?next=/x/y", "/z"), "https://r.lan:5000/z");
         assert_eq!(joined("https://r.lan:5000?a=/b", "y"), "https://r.lan:5000/y");
+        assert_eq!(joined("https://r.lan/v2/a/up?old=1", "../z?new=/a/../b#section"), "https://r.lan/v2/z?new=/a/../b");
+    }
+
+    #[test]
+    fn get_redirects_choose_the_proxy_and_url_credentials_per_hop() {
+        let choice = Some(Some(("http://proxy.example:8080".to_owned(), vec!["origin.example:8443".to_owned()])));
+        let mut seen = Vec::new();
+        let url = "https://fixture:password@origin.example:8443/feed";
+        let (resp, ()) = get_following_redirects(url, 3, |hop| {
+            let direct = ureq_proxy_for_url(choice.clone(), hop).is_some_and(|proxy| proxy.is_none());
+            seen.push((hop.to_owned(), direct));
+            let builder = ureq::http::Response::builder();
+            let builder = match seen.len() {
+                1 => builder.status(302).header("location", "./next"),
+                2 => builder.status(302).header("location", "https://fixture:password@origin.example:9443/archive"),
+                3 => builder.status(302).header("location", url),
+                _ => builder.status(200),
+            };
+            Ok((builder.body(ureq::Body::builder().data(Vec::new()))?, ()))
+        }).unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(seen, [
+            (url.to_owned(), true),
+            ("https://fixture:password@origin.example:8443/next".to_owned(), true),
+            ("https://origin.example:9443/archive".to_owned(), false),
+            ("https://origin.example:8443/feed".to_owned(), true),
+        ]);
+    }
+
+    #[test]
+    fn get_redirects_stop_at_the_limit() {
+        let mut requests = 0;
+        let result = get_following_redirects("https://origin.example/feed", 2, |_| {
+            requests += 1;
+            let resp = ureq::http::Response::builder().status(302).header("location", "/feed")
+                .body(ureq::Body::builder().data(Vec::new()))?;
+            Ok((resp, ()))
+        });
+        assert!(matches!(result, Err(ureq::Error::TooManyRedirects)));
+        assert_eq!(requests, 3);
     }
 
     fn listing(entries: &[&str]) -> Client {
@@ -3697,6 +4188,179 @@ mod tests {
             let heads = a_seen.lock().unwrap().join("\n").to_ascii_lowercase();
             assert!(storage_seen.lock().unwrap().join("\n").to_ascii_lowercase().contains("head /blob"), "the HEAD was followed");
             assert_eq!(heads.contains("post /v2/t/blobs/uploads/"), uploads, "{storage_status}: {heads}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A tar of a few files, the `stargz.index.json` entry eStargz carries
+    /// when `toc` is set.
+    fn fixture_tar(toc: bool) -> Vec<u8> {
+        let mut t = tar::Builder::new(Vec::new());
+        let mut files: Vec<(&str, Vec<u8>)> = vec![("etc/a", vec![b'a'; 3000]), ("etc/b", (0..70_000u32).map(|i| (i * 31 % 253) as u8).collect()), ("c", b"c".to_vec())];
+        if toc {
+            files.push(("stargz.index.json", br#"{"version":1,"entries":[]}"#.to_vec()));
+        }
+        for (name, body) in files {
+            let mut h = tar::Header::new_ustar();
+            h.set_size(body.len() as u64);
+            h.set_mode(0o644);
+            t.append_data(&mut h, name, &body[..]).unwrap();
+        }
+        t.into_inner().unwrap()
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(bytes).unwrap();
+        gz.finish().unwrap()
+    }
+
+    fn zstd(bytes: &[u8]) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(bytes, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
+    /// A zstd skippable frame holding `payload`.
+    fn skippable(magic: u32, payload: &[u8]) -> Vec<u8> {
+        let mut f = magic.to_le_bytes().to_vec();
+        f.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        f.extend_from_slice(payload);
+        f
+    }
+
+    /// The layer blobs real registries serve, each with its media type and
+    /// the tar it unpacks to.
+    fn layer_kinds() -> Vec<(&'static str, &'static str, Vec<u8>, Vec<u8>)> {
+        let tar = fixture_tar(false);
+        let mut kinds = Vec::new();
+        kinds.push(("gzip", "application/vnd.oci.image.layer.v1.tar+gzip", gzip(&tar), tar.clone()));
+        kinds.push(("docker gzip", "application/vnd.docker.image.rootfs.diff.tar.gzip", gzip(&tar), tar.clone()));
+        kinds.push(("zstd", "application/vnd.oci.image.layer.v1.tar+zstd", zstd(&tar), tar.clone()));
+        // Several frames, as `zstd -T0`, pzstd and zstd:chunked write.
+        let mut frames = Vec::new();
+        for part in tar.chunks(5000) {
+            frames.extend(zstd(part));
+        }
+        kinds.push(("zstd, several frames", "application/vnd.oci.image.layer.v1.tar+zstd", frames.clone(), tar.clone()));
+        // zstd:chunked: one frame per stretch of the tar, then the TOC and
+        // the tar-split data in skippable frames, then the footer in one.
+        let mut chunked = frames;
+        chunked.extend(skippable(0x184D_2A50, &zstd(br#"{"version":1,"entries":[]}"#)));
+        chunked.extend(skippable(0x184D_2A50, &zstd(b"tar-split data")));
+        let mut footer = vec![0u8; 56];
+        footer.extend_from_slice(b"GNUlInUx");
+        chunked.extend(skippable(0x184D_2A50, &footer));
+        kinds.push(("zstd:chunked", "application/vnd.oci.image.layer.v1.tar+zstd", chunked, tar.clone()));
+        // A skippable frame first, too.
+        let mut lead = skippable(0x184D_2A5F, b"before");
+        lead.extend(zstd(&tar));
+        kinds.push(("zstd, skippable frame first", "application/vnd.oci.image.layer.v1.tar+zstd", lead, tar.clone()));
+        // eStargz: gzip members (one per stretch), the TOC entry in the tar,
+        // and a footer member with an extra field and nothing inside.
+        let stargz_tar = fixture_tar(true);
+        let mut stargz = Vec::new();
+        for part in stargz_tar.chunks(4096) {
+            stargz.extend(gzip(part));
+        }
+        let mut footer = flate2::GzBuilder::new().extra(format!("{:016x}STARGZ", stargz.len()).into_bytes()).write(Vec::new(), flate2::Compression::default());
+        std::io::Write::flush(&mut footer).unwrap();
+        stargz.extend(footer.finish().unwrap());
+        kinds.push(("eStargz", "application/vnd.oci.image.layer.v1.tar+gzip", stargz, stargz_tar));
+        kinds.push(("uncompressed", "application/vnd.oci.image.layer.v1.tar", tar.clone(), tar.clone()));
+        kinds.push(("docker uncompressed", "application/vnd.docker.image.rootfs.diff.tar", tar.clone(), tar.clone()));
+        kinds.push(("foreign", "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip", gzip(&tar), tar.clone()));
+        kinds.push(("non-distributable", "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip", gzip(&tar), tar));
+        kinds
+    }
+
+    /// A registry of one image of `layers` (media type, blob), its config
+    /// naming `diff_ids`; behind an index with an attestation manifest
+    /// beside it when `index` is set. Foreign layers carry `urls`.
+    fn image_registry(layers: &[(&str, Vec<u8>)], diff_ids: &[String], index: bool) -> String {
+        let config = serde_json::to_vec(&serde_json::json!({"architecture": "amd64", "os": "linux", "rootfs": {"type": "layers", "diff_ids": diff_ids}})).unwrap();
+        let cfg_digest = sha256_digest(&config);
+        let descs: Vec<serde_json::Value> = layers
+            .iter()
+            .map(|(mt, b)| {
+                let mut d = serde_json::json!({"mediaType": mt, "digest": sha256_digest(b), "size": b.len()});
+                if mt.contains("foreign") || mt.contains("nondistributable") {
+                    d["urls"] = serde_json::json!(["https://example.invalid/layer"]);
+                }
+                d
+            })
+            .collect();
+        let manifest = serde_json::to_vec(&serde_json::json!({"schemaVersion": 2, "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+            "config": {"mediaType": "application/vnd.docker.container.image.v1+json", "digest": cfg_digest, "size": config.len()},
+            "layers": descs})).unwrap();
+        let m_digest = sha256_digest(&manifest);
+        let att = serde_json::to_vec(&serde_json::json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST,
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": sha256_digest(b"{}"), "size": 2},
+            "layers": [{"mediaType": "application/vnd.in-toto+json", "digest": sha256_digest(b"att"), "size": 3}]})).unwrap();
+        let att_digest = sha256_digest(&att);
+        let idx = serde_json::to_vec(&serde_json::json!({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [
+            {"mediaType": OCI_MANIFEST, "digest": att_digest, "size": att.len(), "platform": {"architecture": "unknown", "os": "unknown"},
+             "annotations": {"vnd.docker.reference.digest": m_digest, "vnd.docker.reference.type": "attestation-manifest"}},
+            {"mediaType": "application/vnd.docker.distribution.manifest.v2+json", "digest": m_digest, "size": manifest.len(), "platform": {"architecture": "amd64", "os": "linux"}}]})).unwrap();
+        let mut blobs: Vec<(String, Vec<u8>)> = layers.iter().map(|(_, b)| (sha256_digest(b), b.clone())).collect();
+        blobs.push((cfg_digest, config));
+        let (host, _) = path_server(move |path| {
+            if path.contains("/manifests/") {
+                if path.ends_with(&m_digest) || !index {
+                    return (200, "application/vnd.docker.distribution.manifest.v2+json", manifest.clone());
+                }
+                if path.ends_with(&att_digest) {
+                    return (200, OCI_MANIFEST, att.clone());
+                }
+                return (200, "application/vnd.oci.image.index.v1+json", idx.clone());
+            }
+            match blobs.iter().find(|(d, _)| path.ends_with(d.as_str())) {
+                Some((_, b)) => (200, "application/octet-stream", b.clone()),
+                None => (404, "application/json", b"{}".to_vec()),
+            }
+        });
+        host
+    }
+
+    /// Every kind of layer a registry serves pulls, alone, after a layer of
+    /// another kind, and behind an index with an attestation manifest; a
+    /// config naming another number of layers than the manifest is refused.
+    #[test]
+    fn a_pull_takes_every_kind_of_layer_and_refuses_a_wrong_layer_count() {
+        let root = std::env::temp_dir().join(format!("kiri-layer-kinds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let base = fixture_tar(false)[..512].to_vec();
+        let (base_blob, base_tar) = (gzip(&base), base);
+        for (n, (kind, mt, blob, tar)) in layer_kinds().into_iter().enumerate() {
+            for index in [false, true] {
+                let store = Store::open(root.join(format!("{n}-{index}"))).unwrap();
+                store.use_native_checks();
+                let layers = [("application/vnd.oci.image.layer.v1.tar+gzip", base_blob.clone()), (mt, blob.clone())];
+                let good = [sha256_digest(&base_tar), sha256_digest(&tar)];
+                let host = image_registry(&layers, &good, index);
+                let r = Reference::parse(&format!("{host}/kind:1")).unwrap();
+                let image = test_client().pull(&store, &r, &platform, &|_| {}).unwrap_or_else(|e| panic!("{kind} (index {index}): {e}"));
+                assert_eq!(image.layers.len(), 2, "{kind}");
+                assert!(store.has_blob(&sha256_digest(&blob), blob.len() as u64), "{kind}");
+                // The tar the blob holds is the one its config names.
+                let mut out = Vec::new();
+                if mt.ends_with("zstd") {
+                    crate::compress::ZstdFrames::new(&blob[..]).read_to_end(&mut out).unwrap();
+                } else if mt.ends_with("gzip") {
+                    flate2::read::MultiGzDecoder::new(&blob[..]).read_to_end(&mut out).unwrap();
+                } else {
+                    out.clone_from(&blob);
+                }
+                assert_eq!(sha256_digest(&out), good[1], "{kind}");
+
+                // A config that names fewer layers than the manifest.
+                let store = Store::open(root.join(format!("{n}-{index}-count"))).unwrap();
+                store.use_native_checks();
+                let host = image_registry(&layers, &good[..1], index);
+                let r = Reference::parse(&format!("{host}/kind:3")).unwrap();
+                let err = test_client().pull(&store, &r, &platform, &|_| {}).expect_err(kind);
+                assert!(err.to_string().contains("lists 1 layers, the image has 2"), "{kind}: {err}");
+            }
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4288,6 +4952,72 @@ mod tests {
         let roots = crate::roots::trusted();
         assert_eq!(certs.len(), roots.len());
         assert!(certs.iter().zip(roots.iter()).all(|(a, b)| a.der() == b.as_ref()));
+    }
+
+    /// A registry of one image whose manifest declares each layer with the
+    /// size given, whatever the blob's length.
+    fn sized_registry(layers: &[(&str, Vec<u8>, u64)], diff_ids: &[String]) -> String {
+        let config = serde_json::to_vec(&serde_json::json!({"architecture": "amd64", "os": "linux", "rootfs": {"type": "layers", "diff_ids": diff_ids}})).unwrap();
+        let cfg_digest = sha256_digest(&config);
+        let descs: Vec<serde_json::Value> = layers.iter().map(|(mt, b, size)| serde_json::json!({"mediaType": mt, "digest": sha256_digest(b), "size": size})).collect();
+        let manifest = serde_json::to_vec(&serde_json::json!({"schemaVersion": 2, "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+            "config": {"mediaType": "application/vnd.docker.container.image.v1+json", "digest": cfg_digest, "size": config.len()},
+            "layers": descs})).unwrap();
+        let mut blobs: Vec<(String, Vec<u8>)> = layers.iter().map(|(_, b, _)| (sha256_digest(b), b.clone())).collect();
+        blobs.push((cfg_digest, config));
+        let (host, _) = path_server(move |path| {
+            if path.contains("/manifests/") {
+                return (200, "application/vnd.docker.distribution.manifest.v2+json", manifest.clone());
+            }
+            match blobs.iter().find(|(d, _)| path.ends_with(d.as_str())) {
+                Some((_, b)) => (200, "application/octet-stream", b.clone()),
+                None => (404, "application/json", b"{}".to_vec()),
+            }
+        });
+        host
+    }
+
+    /// Two images share a layer. The second's manifest names it by its
+    /// right digest but with a wrong size, larger or smaller: that pull
+    /// fails, as the registry protocol requires (the bytes received must be
+    /// the size declared), and the blob the first image uses stays whole and
+    /// in place, through the store's start-up check too. Nothing of the
+    /// lying manifest is recorded.
+    #[test]
+    fn a_wrong_layer_size_fails_its_pull_and_harms_no_image_sharing_the_blob() {
+        let root = std::env::temp_dir().join(format!("kiri-lying-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let tar = fixture_tar(false);
+        let blob = gzip(&tar);
+        let real = blob.len() as u64;
+        let diff = [sha256_digest(&tar)];
+        let gz = "application/vnd.oci.image.layer.v1.tar+gzip";
+        for (n, lie) in [real + 1, real - 1, real * 2, 1].into_iter().enumerate() {
+            for native in [false, true] {
+                let dir = root.join(format!("{n}-{native}"));
+                let store = Store::open(&dir).unwrap();
+                if native {
+                    store.use_native_checks();
+                }
+                let good = sized_registry(&[(gz, blob.clone(), real)], &diff);
+                test_client().pull(&store, &Reference::parse(&format!("{good}/good:1")).unwrap(), &platform, &|_| {}).unwrap();
+                let liar = sized_registry(&[(gz, blob.clone(), lie)], &diff);
+                let err = test_client().pull(&store, &Reference::parse(&format!("{liar}/liar:1")).unwrap(), &platform, &|_| {}).expect_err("a wrong size must fail the pull");
+                assert!(err.to_string().contains("bytes") || err.to_string().contains("larger than request limit"), "size {lie}: {err}");
+                let names: Vec<String> = store.images().unwrap().into_iter().map(|i| i.name).collect();
+                assert_eq!(names.len(), 1, "size {lie}: only the good image is recorded: {names:?}");
+                assert!(store.has_blob(&sha256_digest(&blob), real), "size {lie}: the shared blob is whole");
+                // The next engine start.
+                let again = Store::open(&dir).unwrap();
+                again.use_native_checks();
+                let repairs = again.check().unwrap();
+                assert!(repairs.is_empty(), "size {lie}: {repairs:?}");
+                assert_eq!(again.images().unwrap().len(), 1, "size {lie}");
+                assert!(again.has_blob(&sha256_digest(&blob), real), "size {lie}: the shared blob survives the start-up check");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

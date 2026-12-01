@@ -71,6 +71,16 @@ function builderSettingsPrefs() {
     ${s.overridden ? `<p class="muted">${tr("KIRI_BUILD_CACHE_GB or KIRI_BUILDER_IDLE_SECS is set for the daemon, and it takes precedence over these.")}</p>` : ""}`;
 }
 
+/* Settings → Builds: Forge, Kiri's own build engine, for `kiri build`, on by
+   default (`kiri builder use buildkit` switches back); BuildKit stays for
+   what it can't do yet. */
+function nativePref() {
+  const n = ui.nb, on = !!n?.native, off = !n || n.error ? " disabled" : "";
+  const l = tr("Build with Forge");
+  return `<div class="pref"><span class="t">${l}</span><span class="d">${tr("{cmd} makes images with Forge, Kiri's own build engine, instead of BuildKit. BuildKit stays available and takes any build Forge can't do yet.", { cmd: `<span class="mono">kiri build</span>` })}</span>
+      <div class="seg" role="group" aria-label="${l}"><button data-nb="0" aria-pressed="${!on}"${off}>${tr("Off")}</button><button data-nb="1" aria-pressed="${on}"${off}>${tr("On")}</button></div></div>${forgeRow()}`;
+}
+
 /* Settings → Builds: Docker's builder or Kiri's for plain `docker build`, at once. */
 function buildsPane() {
   const b = ui.bw;
@@ -90,6 +100,7 @@ function buildsPane() {
     ${note}
     ${builderPref()}
     ${builderSettingsPrefs()}
+    ${nativePref()}
     <p class="muted">${tr("{cmd} always builds on Kiri. A switch applies at once, in terminals already open too. Switching back to Docker puts docker's build settings back as they were before Kiri changed them.", { cmd: cmd("kiri build") })}</p>
   </div>`;
 }

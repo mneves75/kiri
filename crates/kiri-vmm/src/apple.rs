@@ -329,7 +329,12 @@ impl std::fmt::Debug for VsockStream {
 impl Drop for VsockStream {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            on_queue::exec_async(&self.queue, move |tok| drop(conn.into_inner(tok)));
+            on_queue::exec_async(&self.queue, move |tok| {
+                let conn = conn.into_inner(tok);
+                // SAFETY: on the VM's queue, as required by Virtualization.framework.
+                // The device may still retain accepted guest connections (#1077).
+                unsafe { conn.close() };
+            });
         }
     }
 }

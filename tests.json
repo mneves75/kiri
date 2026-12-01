@@ -1,0 +1,45 @@
+{
+  "candidate": {
+    "installed_parent": "b95bdcb5b1d2fea9ae04027a04c0a15d689314ce",
+    "fork_parent": "6d0c7a56648ebd1ed6117de07963f7c4acc86b90",
+    "revision": null
+  },
+  "checks": {
+    "merge": {
+      "status": "resolved",
+      "conflicts": 17
+    },
+    "dependency_audit": {
+      "status": "passed_with_warnings",
+      "command": "cargo audit --no-fetch --json",
+      "vulnerabilities": 0,
+      "warnings": [
+        "RUSTSEC-2024-0370",
+        "RUSTSEC-2024-0429"
+      ]
+    },
+    "kernel_build": {
+      "status": "in_progress"
+    },
+    "unit_tests": {
+      "status": "in_progress",
+      "command": "cargo test --workspace --exclude kiri-init --offline --locked"
+    },
+    "ui_tests": {
+      "status": "in_progress",
+      "command": "python3 scripts/ui-test.py"
+    },
+    "guest_protocol": {
+      "status": "pending"
+    },
+    "macos_smoke": {
+      "status": "pending"
+    },
+    "independent_audit": {
+      "status": "in_progress",
+      "profile": "standard",
+      "budget": 40,
+      "coverage_units_seeded": 13
+    }
+  }
+}
