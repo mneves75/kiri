@@ -44,9 +44,11 @@ impl ForgeBundle {
 pub(crate) fn sync_script(from: &Path, root: &str, kiri_linux: bool, forge: ForgeBundle) -> String {
     let win = |f: &str| sh_quote(&from.join(f).to_string_lossy().replace('\\', "/"));
     let (bin, conf) = (sh_quote(&format!("{root}/usr/local/bin")), sh_quote(&format!("{root}/etc/wsl.conf")));
+    let temp = sh_quote(&format!("{root}/tmp/kiri-sync.XXXXXXXXXX"));
     let mut s = format!(
-        "d=/tmp/kiri-sync.$$; trap 'rm -f $d.*' EXIT; c=0; \
-         fail() {{ echo \"$1\" >&2; exit 1; }}; \
+        "fail() {{ echo \"$1\" >&2; exit 1; }}; \
+         d=$(mktemp -d {temp}) || fail 'could not create private WSL sync staging'; \
+         trap 'rm -f -- \"$d/start\" \"$d/conf\"; rmdir -- \"$d\"' EXIT; c=0; \
          put() {{ \
              if [ ! -L \"$2\" ]; then \
                  if [ -z \"${{4-}}\" ]; then cmp -s \"$1\" \"$2\" && return 0; \
@@ -73,8 +75,8 @@ pub(crate) fn sync_script(from: &Path, root: &str, kiri_linux: bool, forge: Forg
         // script passed as they are would rely on how wsl.exe carries an
         // argument's control characters into Linux, which is not documented.
         s += &format!(
-            "printf %s {} | base64 -d >$d.start || fail 'could not decode kiri-start in WSL'; put $d.start {bin}/kiri-start 755; \
-             if [ -f {conf} ]; then awk -v want={} {} {conf}; else awk -v want={} {} /dev/null; fi >$d.conf || fail 'could not read /etc/wsl.conf in WSL'; put $d.conf {conf} 644; ",
+            "printf %s {} | base64 -d >\"$d/start\" || fail 'could not decode kiri-start in WSL'; put \"$d/start\" {bin}/kiri-start 755; \
+             if [ -f {conf} ]; then awk -v want={} {} {conf}; else awk -v want={} {} /dev/null; fi >\"$d/conf\" || fail 'could not read /etc/wsl.conf in WSL'; put \"$d/conf\" {conf} 644; ",
             base64(KIRI_START.as_bytes()),
             sh_quote(boot_command()),
             sh_quote(BOOT_AWK),
@@ -493,7 +495,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kiri-wslsync-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (from, root, tools) = (dir.join("win"), dir.join("root"), dir.join("tools"));
-        for d in [&from, &root.join("usr/local/bin"), &root.join("etc"), &tools] {
+        for d in [&from, &root.join("usr/local/bin"), &root.join("etc"), &root.join("tmp"), &tools] {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::write(from.join("kiri"), "new kiri").unwrap();
@@ -522,6 +524,7 @@ mod tests {
         // No temp file left behind, and multicall kiri-forge symlink created when not bundled.
         let left: Vec<_> = std::fs::read_dir(root.join("usr/local/bin")).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left.len(), 5, "{left:?}");
+        assert!(std::fs::read_dir(root.join("tmp")).unwrap().next().is_none());
         assert_eq!(std::fs::read_link(root.join("usr/local/bin/kiri-forge")).unwrap(), std::path::Path::new("kiri"));
         assert_eq!(std::fs::read_link(root.join("usr/local/bin/kfg")).unwrap(), std::path::Path::new("kiri-forge"));
         // A bundle without Forge must ignore a file of that name appearing later.
@@ -560,7 +563,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kiri-wslsync-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (from, root, tools) = (dir.join("win"), dir.join("root"), dir.join("tools"));
-        for d in [&from, &root.join("usr/local/bin"), &root.join("etc"), &tools] {
+        for d in [&from, &root.join("usr/local/bin"), &root.join("etc"), &root.join("tmp"), &tools] {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::write(from.join("kiri"), "kiri").unwrap();
@@ -623,6 +626,7 @@ mod tests {
         assert_eq!(out.status.code(), Some(1));
         assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "could not decode kiri-start in WSL");
         assert!(!root.join("usr/local/bin/kiri-start").exists());
+        assert!(std::fs::read_dir(root.join("tmp")).unwrap().next().is_none());
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
