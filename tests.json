@@ -2,7 +2,7 @@
   "candidate": {
     "installed_parent": "b95bdcb5b1d2fea9ae04027a04c0a15d689314ce",
     "fork_parent": "6d0c7a56648ebd1ed6117de07963f7c4acc86b90",
-    "revision": "cbc044bf85475fec44f1e932e7b037f4fa37c018",
+    "revision": "3689c2a28d69d6a2ba9c18153b67fd53203ee938",
     "version": "0.3.1"
   },
   "checks": {
@@ -27,11 +27,11 @@
     },
     "unit_tests": {
       "status": "passed_with_limits",
-      "passed": 1301,
+      "passed": 1302,
       "failed": 0,
       "ignored": 14,
       "filtered": 1,
-      "scope": "macOS Kiri unit test binary before the final version bump and reset-path test"
+      "scope": "Mac host suite before final storage rollback change, which has a separate passing regression"
     },
     "ui_tests": {
       "status": "focused_pass",
@@ -71,8 +71,8 @@
       "blocked": 4
     },
     "build_passthrough": {
-      "status": "retest_pending",
-      "initial_failure": "child fixture cleared writable TMPDIR"
+      "status": "passed",
+      "passed": 5
     },
     "windows_runtime": {
       "status": "not_run",
@@ -97,7 +97,39 @@
       "command": "cargo test --offline --locked -p kiri --bin kiri failed_move_releases_the_reservation_and_records_the_error"
     },
     "release_bundle": {
-      "status": "in_progress"
+      "status": "preview_pass",
+      "profile": "fast",
+      "version": "0.3.1",
+      "signing": "Developer ID",
+      "binary_sha256": "f86adccd0c76b497ab85dbc614bf1f68fd0d29851a4a38b39d2606b464ffc428",
+      "initramfs_sha256": "91daf615487f54a35b1bbb3ccec583c25ff177738f160e602ca6a80d394c0e7f",
+      "checks": [
+        "strict bundle signature",
+        "version",
+        "disposable VM ran Alpine",
+        "Forge built native image and container returned expected content"
+      ]
+    },
+    "workspace_checks": {
+      "status": "passed_across_runs",
+      "passed": 1695,
+      "scope": "Mac workspace checks, Windows fixture rerun, and tooling suites; one Grype mock case was filtered in the sandbox"
+    },
+    "windows_fixtures": {
+      "status": "passed",
+      "passed": 93,
+      "scope": "Non-Windows process fixtures, including generated WSL scripts"
+    },
+    "release_gate": {
+      "status": "blocked",
+      "reasons": [
+        "partial independent baseline audit",
+        "native Windows privilege and WSL validation unavailable"
+      ]
+    },
+    "macos_install": {
+      "status": "awaiting_authorization",
+      "installed": "0.2.2-dev.292"
     }
   }
 }

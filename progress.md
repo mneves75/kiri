@@ -14,3 +14,5 @@
 - The Windows target and test sources cross-checked with `cargo check`. Native Windows behavior remains unverified.
 - Two later lifecycle corrections release a failed storage reservation and prevent reuse of a partially configured bind. The storage regression passed, and both guest regression tests passed inside the disposable VM.
 - The broader browser runner started 77 files and printed 216 pass entries with zero recorded failures before it was stopped during page compaction. The four focused Mac cases passed in full.
+- The five Buildx passthrough tests, all 93 Windows fixture tests, and the tooling tests passed. The Windows cross-check passed after private-directory staging was added to WSL sync.
+- Built a Developer ID-signed fast-profile Mac preview from `3689c2a`. Its isolated engine ran Alpine and built and ran a native Forge image. An independent release gate remains blocked on baseline audit coverage and native Windows verification. Replacing the installed app and restarting the live engine awaits authorization.

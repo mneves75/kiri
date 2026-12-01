@@ -10,7 +10,8 @@ Please do not open a public issue. Use GitHub's private vulnerability
 reporting on this repository (Security → Report a vulnerability).
 
 Include what you found, how to reproduce it, and the Kiri version
-(Kiri → About in the app). You should get a reply within a few days,
+(Kiri → About in the app). For source builds, include the tag or commit.
+You should get a reply within a few days,
 and a fix or a plan once the issue is confirmed. Reporters are credited in
 the release notes unless they prefer not to be.
 
