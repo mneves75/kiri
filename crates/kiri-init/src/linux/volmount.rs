@@ -490,6 +490,17 @@ const BIND_REMOUNT_ATTRS: libc::c_ulong = libc::MS_RDONLY
     | libc::MS_RELATIME
     | libc::MS_STRICTATIME;
 
+const BIND_ACCESS_ATTRS: [(libc::c_ulong, libc::c_ulong); 4] = [
+    (libc::MS_RDONLY, libc::ST_RDONLY),
+    (libc::MS_NOSUID, libc::ST_NOSUID),
+    (libc::MS_NODEV, libc::ST_NODEV),
+    (libc::MS_NOEXEC, libc::ST_NOEXEC),
+];
+
+fn bind_access_matches(requested: libc::c_ulong, actual: libc::c_ulong) -> bool {
+    BIND_ACCESS_ATTRS.iter().all(|&(mount_flag, stat_flag)| requested & mount_flag == 0 || actual & stat_flag != 0)
+}
+
 /// Validates volume mount target, filesystem type, device, and flags before
 /// calling `mount(2)`.
 fn validate_mount(path: &str, kind: &str, device: &str, flags: libc::c_ulong, host_process: bool) -> io::Result<bool> {
@@ -539,6 +550,18 @@ pub fn ensure(path: &str, kind: &str, device: &str, flags_hex: &str, data: &str)
     validate_volume_mount(kind, device, flags, data)?;
     let bind = validate_mount(path, kind, device, flags, super::transport::is_host_process())?;
     if mounted(path) {
+        if bind && BIND_ACCESS_ATTRS.iter().any(|&(flag, _)| flags & flag != 0) {
+            let target = CString::new(path).map_err(|_| invalid("volume option contains NUL"))?;
+            let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+            // SAFETY: target is NUL-terminated and stat is writable storage for statvfs.
+            if unsafe { libc::statvfs(target.as_ptr(), stat.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: statvfs returned success and initialized stat.
+            if !bind_access_matches(flags, unsafe { stat.assume_init() }.f_flag) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "existing bind volume lacks its requested mount restrictions"));
+            }
+        }
         return Ok(());
     }
     let fail = |msg: String| io::Error::other(format!("error while mounting volume '{path}': {msg}"));
@@ -670,6 +693,15 @@ mod tests {
     fn only_inside_the_volume_store() {
         assert!(ensure("/etc", "tmpfs", "tmpfs", "0", "").is_err());
         assert!(ensure("/var/lib/kiri/volumes/../../etc/_data", "tmpfs", "tmpfs", "0", "").is_err());
+    }
+
+    #[test]
+    fn an_existing_bind_must_keep_requested_access_restrictions() {
+        let requested = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV;
+        let actual = libc::ST_RDONLY | libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC;
+        assert!(bind_access_matches(requested, actual));
+        assert!(!bind_access_matches(requested, actual & !libc::ST_RDONLY));
+        assert!(!bind_access_matches(requested, actual & !libc::ST_NODEV));
     }
 
     #[test]
