@@ -130,6 +130,7 @@ fn kiri_forge(env: &Env, args: &[&str], native_env: Option<&str>, stdin: &[u8]) 
     cmd.arg("build").args(args).env_clear();
     cmd.env("PATH", format!("{}:/usr/bin:/bin", env.dir.join("bin").display()))
         .env("HOME", env.dir.join("home"))
+        .env("TMPDIR", &env.dir)
         .env("KIRI_SOCKET", &env.socket)
         .env("KB_OUT", &env.out)
         .env("BUILDX_BUILDER", "kb-test");
@@ -273,10 +274,10 @@ fn a_fallback_hands_docker_the_stdin_dockerfile_and_keeps_its_id_file_private() 
     assert_eq!(&ran.argv[2..], &["-f", "-", ctx.as_str()]);
     let iid = PathBuf::from(std::fs::read_to_string(env.out.join("iidpath")).unwrap().trim());
     assert_eq!(ran.argv[1], format!("--iidfile={}", iid.display()));
-    assert!(!iid.display().to_string().contains(&ran.pid.to_string()), "the name is not the process id: {}", iid.display());
     let dir = iid.parent().unwrap();
-    assert_ne!(dir, std::env::temp_dir().as_path(), "a folder of its own, not the shared one");
-    assert!(dir.file_name().unwrap().to_str().unwrap().len() >= 32, "a random name: {}", dir.display());
+    assert_eq!(dir.parent(), Some(env.dir.as_path()), "a private folder under the child's temporary directory");
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    assert!(!name.contains(&ran.pid.to_string()) && name.len() >= 32, "a random name: {}", dir.display());
     let listing = std::fs::read_to_string(env.out.join("iiddir")).unwrap();
     assert!(listing.starts_with("drwx------"), "only the user enters it: {listing}");
     assert!(!iid.exists() && !dir.exists(), "removed after the build");
@@ -291,7 +292,8 @@ fn a_native_build_with_a_stdin_context_leaves_stdin_to_docker() {
     let tar: Vec<u8> = (0..=255u8).cycle().take(10_000).collect();
     let ran = kiri_forge(&env, &["-t", "app", "-"], None, &tar);
     assert_eq!(ran.stdin, tar, "stderr: {}", ran.stderr);
-    assert_eq!(&ran.argv[2..], &["-t", "app", "-"]);
+    let iid = std::fs::read_to_string(env.out.join("iidpath")).unwrap();
+    assert_eq!(ran.argv, build_argv(&[&format!("--iidfile={}", iid.trim_end()), "-t", "app", "-"]));
     assert!(!ran.requests.iter().any(|r| r.starts_with("POST /kiri/build ")), "{:?}", ran.requests);
     let _ = std::fs::remove_dir_all(&env.dir);
 }
@@ -343,6 +345,7 @@ fn run_kiri_custom(
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", path_dir.display()))
         .env("HOME", env.dir.join("home"))
+        .env("TMPDIR", &env.dir)
         .env("KIRI_SOCKET", &env.socket)
         .env("KB_OUT", &env.out)
         .env("BUILDX_BUILDER", "kb-test")

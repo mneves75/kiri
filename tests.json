@@ -2,7 +2,8 @@
   "candidate": {
     "installed_parent": "b95bdcb5b1d2fea9ae04027a04c0a15d689314ce",
     "fork_parent": "6d0c7a56648ebd1ed6117de07963f7c4acc86b90",
-    "revision": null
+    "revision": "8f3ccbf27aea6f04ebbe8b7ca45033acc19024e0",
+    "version": "0.3.1"
   },
   "checks": {
     "merge": {
@@ -19,27 +20,56 @@
       ]
     },
     "kernel_build": {
-      "status": "in_progress"
+      "status": "passed",
+      "architecture": "arm64",
+      "kernel": "6.18.58",
+      "image_sha256": "39f8235e74d94cd8d622bff2eb2fba602a0ab241b93fa32a384b5faae01a8108"
     },
     "unit_tests": {
-      "status": "in_progress",
-      "command": "cargo test --workspace --exclude kiri-init --offline --locked"
+      "status": "passed_with_limits",
+      "passed": 1301,
+      "failed": 0,
+      "ignored": 14,
+      "filtered": 1,
+      "scope": "macOS Kiri unit test binary before the final version bump and reset-path test"
     },
     "ui_tests": {
-      "status": "in_progress",
-      "command": "python3 scripts/ui-test.py"
+      "status": "focused_pass",
+      "browser": "Chrome",
+      "macos_assertions": 35,
+      "files": [
+        "nativebuild.js",
+        "forge-update.js",
+        "csp.js",
+        "compose-review.js"
+      ]
     },
     "guest_protocol": {
-      "status": "pending"
+      "status": "passed_on_integration",
+      "protocol": 15,
+      "runtime": "macOS Virtualization.framework",
+      "check": "guest received FIN and resumed upload after 125 ms; host received both parts and guest FIN"
     },
     "macos_smoke": {
-      "status": "pending"
+      "status": "passed_on_integration",
+      "source": "449cd50ad3469c0e34de61b9b6a7f2f7cc8e41d9",
+      "check": "isolated engine booted and ran Alpine 3.22 offline"
     },
     "independent_audit": {
-      "status": "in_progress",
+      "status": "partial",
       "profile": "standard",
       "budget": 40,
-      "coverage_units_seeded": 13
+      "covered": 7,
+      "needs_validation": 2,
+      "blocked": 4
+    },
+    "build_passthrough": {
+      "status": "retest_pending",
+      "initial_failure": "child fixture cleared writable TMPDIR"
+    },
+    "windows_runtime": {
+      "status": "not_run",
+      "reason": "Native Windows UAC, Defender, and WSL were unavailable."
     }
   }
 }
