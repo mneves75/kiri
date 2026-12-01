@@ -380,6 +380,7 @@ struct Moving {
 
 static MOVE: Mutex<Moving> = Mutex::new(Moving { to: None, phase: "", done: 0, total: 0, error: None });
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static CHANGE: Mutex<()> = Mutex::new(());
 static USED_CACHE: Mutex<Option<(PathBuf, Instant, u64)>> = Mutex::new(None);
 #[cfg(target_os = "macos")]
 static LAST_IN_USE: Mutex<Option<u64>> = Mutex::new(None);
@@ -756,6 +757,7 @@ pub fn start_reset(engine: &Arc<Engine>) -> Result<Value, Error> {
 }
 
 fn start_to(requested: Option<&str>, fresh: bool, engine: &Arc<Engine>) -> Result<Value, Error> {
+    let _change = CHANGE.try_lock().map_err(|_| Error::Conflict(MOVING_TEXT.into()))?;
     let root = engine.store.root().to_owned();
     let (target, parts) = plan(&root, requested)?;
     check_with(&parts, !fresh).map_err(Error::BadRequest)?;
@@ -766,20 +768,27 @@ fn start_to(requested: Option<&str>, fresh: bool, engine: &Arc<Engine>) -> Resul
     *moving_state() = Moving { to: Some(target.clone()), phase: "stopping", done: 0, total, error: None };
     let answer = status(&root, false);
     let engine = engine.clone();
-    std::thread::Builder::new().name("kiri-storage-move".into()).spawn(move || run_move(&engine, &root, &target, &parts, fresh))?;
+    if let Err(error) = std::thread::Builder::new().name("kiri-storage-move".into()).spawn(move || run_move(&engine, &root, &target, &parts, fresh)) {
+        move_failed(&MOVE, &ACTIVE, error.to_string());
+        return Err(error.into());
+    }
     Ok(answer)
+}
+
+fn move_failed(state: &Mutex<Moving>, active: &AtomicBool, error: String) {
+    {
+        let mut m = state.lock().unwrap_or_else(|error| error.into_inner());
+        m.to = None;
+        m.error = Some(error);
+    }
+    active.store(false, Ordering::SeqCst);
 }
 
 fn run_move(engine: &Engine, root: &Path, target: &Path, parts: &[Part], fresh: bool) {
     crate::diag::info!("moving Kiri's data", from = root.display(), to = target.display(), fresh = fresh);
     let fail = |e: String, resume: Option<(Vec<String>, bool)>| {
         crate::diag::error!("Kiri's data did not move; it stays where it was", to = target.display(), error = &e);
-        {
-            let mut m = moving_state();
-            m.to = None;
-            m.error = Some(e);
-        }
-        ACTIVE.store(false, Ordering::SeqCst);
+        move_failed(&MOVE, &ACTIVE, e);
         if let Some((running, was_stopped)) = resume {
             engine.resume_after_move(was_stopped, running);
         }
@@ -919,6 +928,7 @@ pub fn after_restart(engine: &Arc<Engine>) {
 
 /// `DELETE /kiri/storage/old`: removes the folder the data was moved from.
 pub fn remove_old(engine: &Engine) -> Result<Value, Error> {
+    let _change = CHANGE.try_lock().map_err(|_| Error::Conflict(MOVING_TEXT.into()))?;
     if moving() {
         return Err(Error::Conflict(MOVING_TEXT.into()));
     }
@@ -1058,6 +1068,17 @@ fn switch_unavailable(req: &Request, missing: &Path) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_move_releases_the_reservation_and_records_the_error() {
+        let state = Mutex::new(Moving { to: Some(PathBuf::from("/new")), phase: "stopping", done: 0, total: 10, error: None });
+        let active = AtomicBool::new(true);
+        move_failed(&state, &active, "could not start worker".into());
+        assert!(!active.load(Ordering::SeqCst));
+        let state = state.into_inner().unwrap();
+        assert!(state.to.is_none());
+        assert_eq!(state.error.as_deref(), Some("could not start worker"));
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("kiri-storage-move-{name}-{}", std::process::id()));

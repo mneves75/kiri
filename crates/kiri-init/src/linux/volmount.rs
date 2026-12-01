@@ -559,15 +559,7 @@ pub fn ensure(path: &str, kind: &str, device: &str, flags_hex: &str, data: &str)
         if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
     };
     let result = if bind {
-        // A bind takes no other flags at first; attributes such as ro/nosuid/nodev/noexec are applied by remount.
-        let remount_attrs = flags & BIND_REMOUNT_ATTRS;
-        mount(flags & (libc::MS_BIND | libc::MS_REC), None).and_then(|()| {
-            if remount_attrs != 0 {
-                mount(libc::MS_BIND | libc::MS_REMOUNT | remount_attrs | (flags & libc::MS_REC), None)
-            } else {
-                Ok(())
-            }
-        })
+        mount_bind(flags, |flags| mount(flags, None), || super::sys::umount_lazy(Path::new(path)))
     } else {
         // Enforce MS_NOSUID | MS_NODEV on network/tmpfs volumes for defense in depth.
         mount(flags | libc::MS_NOSUID | libc::MS_NODEV, (!data.is_empty()).then_some(&data_c))
@@ -585,6 +577,21 @@ pub fn ensure(path: &str, kind: &str, device: &str, flags_hex: &str, data: &str)
         msg.push_str(&format!(": {}", super::hostopts::errno_text(&e)));
         io::Error::new(e.kind(), format!("error while mounting volume '{path}': {msg}"))
     })
+}
+
+fn mount_bind(flags: libc::c_ulong, mut mount: impl FnMut(libc::c_ulong) -> io::Result<()>, detach: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let bind = flags & (libc::MS_BIND | libc::MS_REC);
+    mount(bind)?;
+    let attrs = flags & BIND_REMOUNT_ATTRS;
+    if attrs != 0
+        && let Err(error) = mount(bind | libc::MS_REMOUNT | attrs)
+    {
+        if let Err(cleanup) = detach() {
+            return Err(io::Error::new(error.kind(), format!("{error}; could not detach the incomplete bind: {cleanup}")));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn hide_password(data: &str) -> String {
@@ -663,6 +670,22 @@ mod tests {
     fn only_inside_the_volume_store() {
         assert!(ensure("/etc", "tmpfs", "tmpfs", "0", "").is_err());
         assert!(ensure("/var/lib/kiri/volumes/../../etc/_data", "tmpfs", "tmpfs", "0", "").is_err());
+    }
+
+    #[test]
+    fn failed_bind_remount_detaches_the_incomplete_mount() {
+        let mut calls = Vec::new();
+        let mut detached = false;
+        let result = mount_bind(libc::MS_BIND | libc::MS_RDONLY, |flags| {
+            calls.push(flags);
+            if flags & libc::MS_REMOUNT != 0 { Err(io::Error::from(io::ErrorKind::PermissionDenied)) } else { Ok(()) }
+        }, || {
+            detached = true;
+            Ok(())
+        });
+        assert_eq!(calls, [libc::MS_BIND, libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY]);
+        assert!(detached);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]
