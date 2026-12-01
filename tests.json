@@ -128,8 +128,18 @@
       ]
     },
     "macos_install": {
-      "status": "awaiting_authorization",
-      "installed": "0.2.2-dev.292"
+      "status": "passed",
+      "installed": "0.3.1",
+      "previous": "0.2.2-dev.292",
+      "binary_sha256": "f86adccd0c76b497ab85dbc614bf1f68fd0d29851a4a38b39d2606b464ffc428",
+      "workloads_before": 6,
+      "workloads_restored": 6,
+      "checks": [
+        "strict Developer ID signature",
+        "live engine version",
+        "Alpine on kernel 6.18.58",
+        "PostgreSQL readiness and published loopback port"
+      ]
     }
   }
 }
