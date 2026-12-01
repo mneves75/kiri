@@ -905,13 +905,15 @@ pub fn restart_engine() -> io::Result<()> {
     let distro = crate::setup::saved_distro().ok_or_else(|| io::Error::other("Kiri's Linux is not set up"))?;
     // Verify bundled binaries against embedded KIRI_BUNDLE_SHA256 before copying
     // or executing them as root inside WSL.
-    crate::setup::verified("kiri")?;
-    crate::setup::verified("kiri-init")?;
+    let from = dir();
+    crate::setup::verified_in(&from, "kiri")?;
+    crate::setup::verified_in(&from, "kiri-init")?;
+    let forge = crate::setup::verified_forge(&from)?;
     let script = if distro == crate::setup::KIRI_DISTRO {
-        format!("( {} ) >/dev/null || exit 1; pkill -f '/usr/local/bin/[k]iri bridge'; /usr/local/bin/kiri-start --restart", crate::wslsync::sync_script(&dir(), "", true))
+        format!("( {} ) >/dev/null || exit 1; pkill -f '/usr/local/bin/[k]iri bridge'; /usr/local/bin/kiri-start --restart", crate::wslsync::sync_script(&from, "", true, forge))
     } else {
-        let install = crate::setup::to_wsl(&distro, &crate::setup::verified("install.sh")?)?;
-        format!("sh {} && pkill -f '/usr/local/bin/[k]iri bridge'; true", crate::wslsync::sh_quote(&install))
+        let install = crate::setup::to_wsl(&distro, &crate::setup::verified_in(&from, "install.sh")?)?;
+        format!("sh {} {} || exit 1; pkill -f '/usr/local/bin/[k]iri bridge'; true", crate::wslsync::sh_quote(&install), crate::wslsync::sh_quote(&forge.install_arg()))
     };
     let mut cmd = crate::win::tool("wsl.exe");
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NO_WINDOW);
@@ -1174,13 +1176,15 @@ pub fn restart_now() {
 
 #[cfg(windows)]
 pub fn sync_engine() -> io::Result<bool> {
-    if !dir().join("kiri").is_file() || !dir().join("kiri-init").is_file() {
+    let from = dir();
+    if !from.join("kiri").is_file() || !from.join("kiri-init").is_file() {
         return Ok(false);
     }
-    crate::setup::verified("kiri")?;
-    crate::setup::verified("kiri-init")?;
+    crate::setup::verified_in(&from, "kiri")?;
+    crate::setup::verified_in(&from, "kiri-init")?;
+    let forge = crate::setup::verified_forge(&from)?;
     let distro = crate::setup::saved_distro().ok_or_else(|| io::Error::other("Kiri's Linux is not set up"))?;
-    let script = crate::wslsync::sync_script(&dir(), "", distro == crate::setup::KIRI_DISTRO);
+    let script = crate::wslsync::sync_script(&from, "", distro == crate::setup::KIRI_DISTRO, forge);
     let mut cmd = crate::win::tool("wsl.exe");
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NO_WINDOW);
     let out = output_within(cmd.args(crate::wslsync::wsl_sh(&distro, &script)), WSL_LIMIT)?;

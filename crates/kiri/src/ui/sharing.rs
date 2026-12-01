@@ -42,6 +42,7 @@ static SIGNING_IN: AtomicBool = AtomicBool::new(false);
 static SERVED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 fn with_links<R>(f: impl FnOnce(&mut HashMap<u64, Link>) -> R) -> R {
+    // Queue state updates under the lock so stale events cannot revive a removed link.
     f(LINKS.lock().unwrap().get_or_insert_with(HashMap::new))
 }
 
@@ -63,17 +64,16 @@ fn account() -> Value {
 /// Everything the Share view shows: the account and the open links.
 pub fn list() {
     emit(account().to_string());
-    let links: Vec<Value> = with_links(|m| {
-        let mut v: Vec<_> = m
+    with_links(|m| {
+        let mut links: Vec<_> = m
             .iter()
             .map(|(id, l)| json!({"id": id, "source": l.source, "target": l.target, "name": l.name, "url": l.url, "state": l.state, "requests": l.requests, "in": l.bytes_in, "out": l.bytes_out}))
             .collect();
-        v.sort_by_key(|x| x["id"].as_u64());
-        v
+        links.sort_by_key(|x| x["id"].as_u64());
+        let [r, i, o] = &SERVED;
+        let served = json!({"requests": r.load(Ordering::Relaxed), "in": i.load(Ordering::Relaxed), "out": o.load(Ordering::Relaxed)});
+        emit(json!({"type": "shares", "shares": links, "served": served}).to_string());
     });
-    let [r, i, o] = &SERVED;
-    let served = json!({"requests": r.load(Ordering::Relaxed), "in": i.load(Ordering::Relaxed), "out": o.load(Ordering::Relaxed)});
-    emit(json!({"type": "shares", "shares": links, "served": served}).to_string());
 }
 
 /// The account's plan and what it has used this month, from the edge.
@@ -184,37 +184,61 @@ fn unforward(port: Option<u16>) {
     }
 }
 
-fn start(source: String, name: String, resolve: impl FnOnce() -> std::io::Result<(share::Target, Option<u16>)> + Send + 'static) {
+fn start(source: String, name: String, resolve: impl FnOnce() -> std::io::Result<(share::Target, Option<u16>)> + Send + 'static) -> (u64, std::thread::JoinHandle<()>) {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = Some(name.trim().to_owned()).filter(|n| !n.is_empty());
-    std::thread::spawn(move || {
+    with_links(|m| {
+        m.insert(id, Link { source: source.clone(), target: source.clone(), name: name.clone(), url: None, state: "connecting", requests: 0, bytes_in: 0, bytes_out: 0, handle: None, forward: None });
+        emit(json!({"type": "share", "id": id, "source": source, "target": source, "name": name, "state": "connecting"}).to_string());
+    });
+    let worker = std::thread::spawn(move || {
+        if !with_links(|m| m.contains_key(&id)) {
+            return;
+        }
         let (resolved, forward) = match resolve() {
             Ok(t) => t,
-            Err(e) => return emit(json!({"type": "share", "id": id, "source": source, "target": source, "state": "ended", "reason": e.to_string(), "error": true}).to_string()),
+            Err(e) => {
+                start_failed(id, e);
+                return;
+            }
         };
-        let shown = resolved.display.clone();
-        with_links(|m| m.insert(id, Link { source: source.clone(), target: shown.clone(), name: name.clone(), url: None, state: "connecting", requests: 0, bytes_in: 0, bytes_out: 0, handle: None, forward }));
-        emit(json!({"type": "share", "id": id, "source": source, "target": shown, "name": name, "state": "connecting"}).to_string());
+        let pending = with_links(|m| {
+            let Some(l) = m.get_mut(&id) else { return false };
+            if l.target != resolved.display {
+                l.target.clone_from(&resolved.display);
+                emit(json!({"type": "share", "id": id, "target": l.target}).to_string());
+            }
+            true
+        });
+        if !pending {
+            unforward(forward);
+            return;
+        }
         let started = share::start(share::Options { target: resolved, name, app: true }, move |ev| {
-            if let share::Event::Request(r) = &ev {
-                for (n, add) in SERVED.iter().zip([1, r.bytes_in, r.bytes_out]) {
-                    n.fetch_add(add, Ordering::Relaxed);
-                }
-                with_links(|m| {
-                    if let Some(l) = m.get_mut(&id) {
+            if matches!(&ev, share::Event::Ended { .. }) {
+                let forward = with_links(|m| {
+                    let link = m.remove(&id)?;
+                    emit(event(id, ev).to_string());
+                    link.forward
+                });
+                unforward(forward);
+                return;
+            }
+            with_links(|m| {
+                let mut link = m.get_mut(&id);
+                if let share::Event::Request(r) = &ev {
+                    for (n, add) in SERVED.iter().zip([1, r.bytes_in, r.bytes_out]) {
+                        n.fetch_add(add, Ordering::Relaxed);
+                    }
+                    if let Some(l) = &mut link {
                         l.requests += 1;
                         l.bytes_in += r.bytes_in;
                         l.bytes_out += r.bytes_out;
                     }
-                });
-            }
-            let v = event(id, ev);
-            with_links(|m| match v["state"].as_str() {
-                Some("ended") => {
-                    unforward(m.remove(&id).and_then(|l| l.forward));
                 }
-                Some(s) => {
-                    if let Some(l) = m.get_mut(&id) {
+                if let Some(l) = link {
+                    let v = event(id, ev);
+                    if let Some(s) = v["state"].as_str() {
                         l.state = match s {
                             "live" => "live",
                             "reconnecting" => "reconnecting",
@@ -224,38 +248,60 @@ fn start(source: String, name: String, resolve: impl FnOnce() -> std::io::Result
                             l.url = Some(u.to_owned());
                         }
                     }
+                    emit(v.to_string());
                 }
-                None => {}
             });
-            emit(v.to_string());
         });
+        // The worker owns the forward until it can hand both resources to the
+        // link. Cancellation or an early Ended event removes that link.
         match started {
-            // Unless it already ended, keep the tunnel so Stop can close it.
             Ok(h) => {
                 let leftover = with_links(|m| match m.get_mut(&id) {
                     Some(l) => {
                         l.handle = Some(h);
+                        l.forward = forward;
                         None
                     }
                     None => Some(h),
                 });
                 if let Some(h) = leftover {
                     h.stop();
+                    unforward(forward);
                 }
             }
             Err(e) => {
-                unforward(with_links(|m| m.remove(&id)).and_then(|l| l.forward));
-                emit(json!({"type": "share", "id": id, "state": "ended", "reason": e.to_string(), "error": true}).to_string());
+                start_failed(id, e);
+                unforward(forward);
             }
+        }
+    });
+    (id, worker)
+}
+
+fn start_failed(id: u64, error: std::io::Error) {
+    with_links(|m| {
+        if m.remove(&id).is_some() {
+            emit(event(id, share::Event::Ended { reason: error.to_string(), error: true }).to_string());
         }
     });
 }
 
+fn stop_link(id: u64, link: Link) {
+    if let Some(h) = link.handle {
+        h.stop();
+    }
+    unforward(link.forward);
+    emit(event(id, share::Event::Ended { reason: "stopped".into(), error: false }).to_string());
+}
+
+fn take_links() -> HashMap<u64, Link> {
+    with_links(std::mem::take)
+}
+
 /// Closes a link; its last event is `ended`.
 pub fn close(id: u64) {
-    let handle = with_links(|m| m.get_mut(&id).and_then(|l| l.handle.take()));
-    if let Some(h) = handle {
-        std::thread::spawn(move || h.stop());
+    if let Some(link) = with_links(|m| m.remove(&id)) {
+        std::thread::spawn(move || stop_link(id, link));
     }
 }
 
@@ -263,10 +309,10 @@ pub fn close(id: u64) {
 /// `kiri share` on this computer (the account's tunnels with this machine's
 /// id), so nothing stays public while Kiri is off.
 pub fn close_all() {
-    let handles: Vec<share::Handle> = with_links(|m| m.values_mut().filter_map(|l| l.handle.take()).collect());
+    let links = take_links();
     std::thread::spawn(move || {
-        for h in handles {
-            h.stop();
+        for (id, link) in links {
+            stop_link(id, link);
         }
         let Ok(live) = share::tunnels() else { return };
         let device = share::load().map(|c| c.device).unwrap_or_default();
@@ -423,10 +469,10 @@ pub fn cancel_sign_in() {
 
 /// Signs out and closes every link, since they ran on this account.
 pub fn sign_out() {
-    let handles: Vec<_> = with_links(|m| m.values_mut().filter_map(|l| l.handle.take()).collect());
+    let links = take_links();
     std::thread::spawn(move || {
-        for h in handles {
-            h.stop();
+        for (id, link) in links {
+            stop_link(id, link);
         }
         if let Err(e) = share::logout() {
             emit(json!({"type": "sharelogin", "error": e.to_string()}).to_string());
@@ -452,6 +498,41 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn stop_removes_pending_links_while_their_targets_resolve() {
+        fn pending(source: &str) -> (u64, std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+            let (entered, waiting) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let (id, worker) = start(source.into(), String::new(), move || {
+                entered.send(()).unwrap();
+                resume.recv().unwrap();
+                Err(std::io::Error::other("test resolver failed"))
+            });
+            waiting.recv().unwrap();
+            (id, release, worker)
+        }
+
+        let (first, finish_first, first_worker) = pending("example");
+        assert!(with_links(|m| m.contains_key(&first)));
+        close(first);
+        assert!(!with_links(|m| m.contains_key(&first)));
+
+        let (second, finish_second, second_worker) = pending("example");
+        finish_first.send(()).unwrap();
+        first_worker.join().unwrap();
+        assert!(with_links(|m| m.contains_key(&second)));
+
+        let links = take_links();
+        assert!(links.contains_key(&second));
+        assert!(!with_links(|m| m.contains_key(&second)));
+        for (id, link) in links {
+            stop_link(id, link);
+        }
+        finish_second.send(()).unwrap();
+        second_worker.join().unwrap();
+        assert!(!with_links(|m| m.contains_key(&second)));
+    }
 
     fn t(url: &str, machine: &str, device: &str, kind: &str, client: &str) -> share::LiveTunnel {
         share::LiveTunnel { name: "x".into(), url: url.into(), machine: machine.into(), device: device.into(), kind: kind.into(), client: client.into(), ..Default::default() }

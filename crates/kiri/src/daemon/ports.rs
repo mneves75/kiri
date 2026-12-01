@@ -3350,13 +3350,14 @@ fn read_exact_timeout(fd: std::os::fd::RawFd, buf: &mut [u8], timeout: Duration)
 /// FIN in each direction because Virtualization.framework can lose a socket
 /// half-close. TCP may continue in either direction after its peer sends FIN.
 fn relay_guest_target(guest_fd: std::os::fd::RawFd, target_fd: std::os::fd::RawFd) -> io::Result<()> {
-    relay_guest_target_with(guest_fd, target_fd, TCP_STALL)
+    relay_guest_target_with(guest_fd, target_fd, TCP_STALL, read_relay_socket)
 }
 
 fn relay_guest_target_with(
     guest_fd: std::os::fd::RawFd,
     target_fd: std::os::fd::RawFd,
     stall: Duration,
+    mut read_target: impl FnMut(std::os::fd::RawFd, &mut [u8]) -> io::Result<usize>,
 ) -> io::Result<()> {
     const CAP: usize = MAX_RELAY_PAYLOAD + RELAY_FRAME_HEADER;
     const READY: libc::c_short = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
@@ -3368,6 +3369,7 @@ fn relay_guest_target_with(
     let mut t2g: VecDeque<u8> = VecDeque::with_capacity(CAP);
     let mut g_eof = false;
     let mut t_eof = false;
+    let mut target_read_error = None;
     let mut t_shut_wr = false;
     let mut guest_closed = false;
     let mut g2t_stall: Option<Instant> = None;
@@ -3376,6 +3378,9 @@ fn relay_guest_target_with(
     let mut tmp = [0u8; 32 * 1024];
 
     loop {
+        if t2g.is_empty() && let Some(error) = target_read_error.take() {
+            return Err(error);
+        }
         if t_shut_wr && t_eof && t2g.is_empty() {
             if guest_closed {
                 return Ok(());
@@ -3394,7 +3399,7 @@ fn relay_guest_target_with(
         };
 
         let mut g_ev: libc::c_short = 0;
-        if !guest_closed && g2t.len() < CAP {
+        if target_read_error.is_none() && !guest_closed && g2t.len() < CAP {
             g_ev |= libc::POLLIN;
         }
         if !t2g.is_empty() {
@@ -3402,10 +3407,10 @@ fn relay_guest_target_with(
         }
 
         let mut t_ev: libc::c_short = 0;
-        if !t_eof && t2g.len() + RELAY_FRAME_HEADER < CAP {
+        if target_read_error.is_none() && !t_eof && t2g.len() + RELAY_FRAME_HEADER < CAP {
             t_ev |= libc::POLLIN;
         }
-        if !g2t.is_empty() {
+        if !t_shut_wr && !g2t.is_empty() {
             t_ev |= libc::POLLOUT;
         }
 
@@ -3431,7 +3436,7 @@ fn relay_guest_target_with(
             return Err(e);
         }
 
-        if fds[0].revents & READY != 0 && g2t.len() < CAP {
+        if target_read_error.is_none() && fds[0].revents & READY != 0 && g2t.len() < CAP {
             if g_eof {
                 match read_relay_socket(guest_fd, &mut tmp[..1]) {
                     Ok(0) if t_eof && t2g.is_empty() => guest_closed = true,
@@ -3461,7 +3466,7 @@ fn relay_guest_target_with(
         if !t_eof && fds[1].revents & READY != 0 {
             while t2g.len() + RELAY_FRAME_HEADER < CAP {
                 let want = (CAP - t2g.len() - RELAY_FRAME_HEADER).min(tmp.len());
-                match read_relay_socket(target_fd, &mut tmp[..want]) {
+                match read_target(target_fd, &mut tmp[..want]) {
                     Ok(n) => {
                         t2g.extend((n as u32).to_be_bytes());
                         t2g.extend(&tmp[..n]);
@@ -3471,17 +3476,32 @@ fn relay_guest_target_with(
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        // Drain the response already read without framing the reset as a FIN.
+                        target_read_error = Some(e);
+                        g2t.clear();
+                        g2t_stall = None;
+                        break;
+                    }
                 }
             }
         }
 
         if !g2t.is_empty() {
-            let wrote = flush_nonblock(target_fd, &mut g2t, CAP)?;
-            if g2t.is_empty() {
-                g2t_stall = None;
-            } else if wrote > 0 || g2t_stall.is_none() {
-                g2t_stall = Some(Instant::now());
+            if t_shut_wr {
+                g2t.clear();
+            } else {
+                match flush_nonblock(target_fd, &mut g2t, CAP) {
+                    Ok(_) if g2t.is_empty() => g2t_stall = None,
+                    Ok(wrote) if wrote > 0 || g2t_stall.is_none() => g2t_stall = Some(Instant::now()),
+                    Ok(_) => {}
+                    Err(_) => {
+                        // A target may stop reading early while still sending its answer.
+                        t_shut_wr = true;
+                        g2t.clear();
+                        g2t_stall = None;
+                    }
+                }
             }
         }
 
@@ -3494,7 +3514,7 @@ fn relay_guest_target_with(
             }
         }
 
-        if g_eof && g2t.is_empty() && !t_shut_wr {
+        if target_read_error.is_none() && g_eof && g2t.is_empty() && !t_shut_wr {
             shutdown_fd(target_fd, libc::SHUT_WR);
             t_shut_wr = true;
         }
@@ -3813,6 +3833,7 @@ pub fn listening<S: AsRef<str>>(lines: &[S], host_network: bool) -> (Vec<u16>, V
 
 #[cfg(test)]
 mod tests {
+    static TCP_PERMIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use super::{MAX_PEER_SESSIONS, MAX_REMOTE_SESSIONS, MAX_TCP_SESSIONS, NAT_PORTS, REMOTE_SESSIONS, TCP_SESSIONS, dial_loopback, host_bound_allowed, host_loopback_from, kernel_forwards, kernel_host_ip, listening, loopback_relayed, nat_port, relays_too, tcp_permit};
     use std::net::IpAddr;
     use std::sync::atomic::Ordering;
@@ -3989,6 +4010,7 @@ mod tests {
 
     #[test]
     fn tcp_permits_are_bounded_and_released() {
+        let _lock = TCP_PERMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let local: IpAddr = "127.0.0.1".parse().unwrap();
         let held: Vec<_> = (0..MAX_TCP_SESSIONS).map(|_| tcp_permit(local).expect("permit below limit")).collect();
         assert!(tcp_permit(local).is_none());
@@ -5374,6 +5396,7 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
 
     #[test]
     fn egress_and_host_bound_permits_are_bounded_and_decoupled_from_published_ports() {
+        let _lock = TCP_PERMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut egress_permits = Vec::new();
         for _ in 0..super::MAX_EGRESS_SESSIONS {
             egress_permits.push(super::try_acquire_slot(&super::EGRESS_SESSIONS, super::MAX_EGRESS_SESSIONS).unwrap());
@@ -5391,6 +5414,68 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         #[cfg(not(target_os = "macos"))]
         let dir = "/proc/self/fd";
         std::fs::read_dir(dir).map(|it| it.count()).unwrap_or(0)
+    }
+
+    #[test]
+    fn guest_target_relay_drains_response_after_target_read_error() {
+        use std::io::{ErrorKind, Read, Write};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const RESPONSE: &[u8] = b"partial response";
+        for guest_stalled in [false, true] {
+            let (mut guest, mut guest_relay) = UnixStream::pair().unwrap();
+            guest.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            if guest_stalled {
+                guest_relay.set_nonblocking(true).unwrap();
+                // Fill the send queue, including any room for a short write.
+                for bytes in [&[0u8; 8192][..], &[0u8][..]] {
+                    loop {
+                        match guest_relay.write(bytes) {
+                            Ok(n) => assert_ne!(n, 0),
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(e) => panic!("{e}"),
+                        }
+                    }
+                }
+            }
+
+            let (mut target, target_relay) = UnixStream::pair().unwrap();
+            target.write_all(b"ready").unwrap();
+            let (done, relay_result) = mpsc::channel();
+            let relay = std::thread::spawn(move || {
+                let mut first_read = true;
+                let result = super::relay_guest_target_with(
+                    guest_relay.as_raw_fd(),
+                    target_relay.as_raw_fd(),
+                    Duration::from_millis(100),
+                    |_, out| {
+                        if std::mem::take(&mut first_read) {
+                            out[..RESPONSE.len()].copy_from_slice(RESPONSE);
+                            Ok(RESPONSE.len())
+                        } else {
+                            Err(ErrorKind::ConnectionReset.into())
+                        }
+                    },
+                );
+                drop(guest_relay);
+                done.send(result.unwrap_err().kind()).unwrap();
+            });
+
+            let expected = if guest_stalled {
+                ErrorKind::TimedOut
+            } else {
+                let mut bytes = Vec::new();
+                guest.read_to_end(&mut bytes).unwrap();
+                assert_eq!(&bytes[..4], &(RESPONSE.len() as u32).to_be_bytes());
+                assert_eq!(&bytes[4..], RESPONSE);
+                ErrorKind::ConnectionReset
+            };
+            assert_eq!(relay_result.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
+            relay.join().unwrap();
+        }
     }
 
     #[test]
@@ -5502,6 +5587,25 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             srv_t.join().unwrap();
             assert_eq!(got.len(), expected.len());
             assert_eq!(Sha256::digest(&got), Sha256::digest(&expected));
+        }
+
+        // A target that stopped accepting an upload can still send a response.
+        {
+            let (mut target, target_relay) = guest_pair();
+            target.shutdown(Shutdown::Read).unwrap();
+            target.write_all(b"request rejected\n").unwrap();
+            target.shutdown(Shutdown::Write).unwrap();
+
+            let (mut guest_client, guest_server) = guest_pair();
+            write_frames(&mut guest_client, b"unfinished upload");
+            send_fin(&mut guest_client);
+            let relay_t = std::thread::spawn(move || {
+                super::relay_guest_target_with(guest_server.as_raw_fd(), target_relay.as_raw_fd(), Duration::from_secs(2), super::read_relay_socket).unwrap();
+            });
+
+            assert_eq!(read_response(&mut guest_client), b"request rejected\n");
+            drop(guest_client);
+            relay_t.join().unwrap();
         }
 
         // The guest resumes a paused upload after receiving the target's FIN.

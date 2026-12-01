@@ -5,11 +5,9 @@
 //! tool is resolved to its real System32 path, and the DLL search path is
 //! pinned to System32 for anything loaded at run time (WebView2's loader).
 //!
-//! PowerShell only ever runs script files installed beside kiri-win.exe
-//! (contrib/windows), with `-File` and their parameters as arguments; never
-//! script text this binary carries, encoded or not. A hidden PowerShell fed
-//! an encoded script is what malware droppers do, and Defender's machine
-//! learning quarantined a kiri-win.exe that did it (Trojan:Win32/Bearfoos.A!ml).
+//! Ordinary scripts use `-File`. The elevated helper uses a plain bootstrap
+//! command to verify the script bytes inside the elevated process before it
+//! runs them. An older encoded invocation was quarantined by Defender.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,9 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROA
 
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
-/// What every script kiri-win runs gets before `-File <script>`: no
-/// profile, no prompts, and no execution policy in the way of Kiri's own
-/// unsigned scripts.
+/// PowerShell options for ordinary scripted commands.
 pub const PS_FILE: [&str; 5] = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"];
 
 /// `C:\Windows\System32`, from the API rather than any environment variable.
@@ -72,17 +68,48 @@ pub fn tool(name: &str) -> Command {
     Command::new(resolve(name))
 }
 
-/// Runs a script file (contrib/windows/kiri-admin.ps1) in an elevated
-/// PowerShell and waits for it: ShellExecuteEx's "runas", so Windows asks
-/// for an administrator's approval first. Its exit code, or an error if it
-/// did not start: ERROR_CANCELLED (1223) when the approval was declined.
-/// Straight from here, with no PowerShell `Start-Process -Verb RunAs` in
-/// between to carry it, and its console window shows (no
-/// `-WindowStyle Hidden`): Windows' approval prompt does anyway.
-pub fn elevated_script(script: &Path, args: &[&str]) -> io::Result<u32> {
-    let script = script.to_string_lossy();
-    let all: Vec<&str> = PS_FILE.iter().copied().chain(Some(&*script)).chain(args.iter().copied()).collect();
-    elevated(&resolve("powershell.exe"), &all)
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AdminAction<'a> {
+    Wsl { msi: &'a str, sha256: &'a str },
+    Components,
+    Dns { suffix: &'a str, off: bool },
+}
+
+fn ps_string(value: &str) -> String {
+    let encoded = crate::wslsync::base64(value.as_bytes());
+    format!("([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))")
+}
+
+fn admin_command(script: &Path, sha256: &str, action: AdminAction<'_>) -> String {
+    let path = ps_string(&script.to_string_lossy());
+    let sha256 = ps_string(sha256);
+    let args = match action {
+        AdminAction::Wsl { msi, sha256 } => format!("-Wsl -Msi {} -Sha256 {}", ps_string(msi), ps_string(sha256)),
+        AdminAction::Components => "-Components".to_owned(),
+        AdminAction::Dns { suffix, off } => format!("-Dns -Suffix {}{}", ps_string(suffix), if off { " -Off" } else { "" }),
+    };
+    // Read at most 16 KiB plus one byte and hash the same buffer PowerShell
+    // parses. The helper lives in a user-writable directory even after UAC.
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $reader = [IO.BinaryReader]::new([IO.File]::OpenRead({path})); \
+         try {{ $bytes = $reader.ReadBytes(16385) }} finally {{ $reader.Dispose() }}; \
+         if ($bytes.Length -gt 16384) {{ throw 'Kiri admin helper is too large' }}; \
+         $hash = [Security.Cryptography.SHA256]::Create(); \
+         try {{ $hex = [BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-', '') }} finally {{ $hash.Dispose() }}; \
+         if ($hex -ne {sha256}) {{ throw 'Kiri admin helper checksum mismatch' }}; \
+         $LASTEXITCODE = 0; \
+         & ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString($bytes))) {args}; \
+         exit $LASTEXITCODE"
+    )
+}
+
+/// Windows asks for approval before PowerShell verifies and invokes the helper.
+/// Keep the console visible and use a plain command. Defender previously
+/// flagged Kiri when it used hidden PowerShell with `-EncodedCommand`.
+pub(crate) fn elevated_script(script: &Path, sha256: &str, action: AdminAction<'_>) -> io::Result<u32> {
+    let command = admin_command(script, sha256, action);
+    elevated(&resolve("powershell.exe"), &["-NoProfile", "-NonInteractive", "-Command", &command])
 }
 
 /// Runs a program elevated (ShellExecuteEx's "runas": Windows asks for an
@@ -213,6 +240,20 @@ fn mismatch(build: &str, native: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::{admin_command, AdminAction};
+    use std::path::Path;
+
+    #[test]
+    fn verified_admin_command_embeds_literal_values_and_preserves_exit_code() {
+        let command = admin_command(Path::new("A’ $ "), "helper hash", AdminAction::Wsl { msi: "B' $ ", sha256: "msi hash" });
+        assert!(command.contains("OpenRead(([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('QeKAmSAkIA=='))))"));
+        assert!(command.contains(" -Wsl -Msi ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('QicgJCA='))) -Sha256 "));
+        assert!(command.find("ComputeHash($bytes)").unwrap() < command.find("[ScriptBlock]::Create").unwrap());
+        assert!(command.ends_with("exit $LASTEXITCODE"));
+        assert!(!command.contains("A’ $ "));
+        assert!(!command.contains("B' $ "));
+    }
+
     #[test]
     fn quotes_arguments_as_windows_reads_them() {
         assert_eq!(super::quote("-Dns"), "-Dns");

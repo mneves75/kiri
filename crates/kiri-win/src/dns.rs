@@ -131,17 +131,11 @@ pub fn installed() -> bool {
 /// for an administrator's approval. A refusal is an error whose message
 /// says "canceled". The PowerShell runs kiri-admin.ps1 -Dns (contrib/windows,
 /// installed beside this exe and checked against this build's SHA-256), with
-/// the suffix and -Off as arguments. A script file, not one built here and
-/// run with -EncodedCommand: an elevated, hidden PowerShell fed an encoded
-/// script is what malware droppers do, and Defender quarantined a
-/// kiri-win.exe that carried it (Trojan:Win32/Bearfoos.A!ml).
+/// the suffix and -Off as arguments.
 pub fn install(on: bool) -> io::Result<()> {
-    let script = crate::setup::verified("kiri-admin.ps1")?;
-    let mut args = vec!["-Dns", "-Suffix", SUFFIX];
-    if !on {
-        args.push("-Off");
-    }
-    match crate::win::elevated_script(&script, &args) {
+    let (script, hash) = crate::setup::verified_admin()?;
+    let action = crate::win::AdminAction::Dns { suffix: SUFFIX, off: !on };
+    match crate::win::elevated_script(&script, &hash, action) {
         Ok(0) => Ok(()),
         // As before: a declined approval, or anything else that kept it from starting.
         Ok(2) | Err(_) => Err(io::Error::other("canceled")),

@@ -148,13 +148,24 @@ pub fn distro() -> Option<String> {
 /// `cargo xtask windows` (`name=hash;…`). A dev build has none.
 const BUNDLE_SHA256: Option<&str> = option_env!("KIRI_BUNDLE_SHA256");
 
+fn bundle_checksum<'a>(manifest: Option<&'a str>, rel: &str) -> Option<&'a str> {
+    manifest?.split(';').find_map(|entry| {
+        let (name, hash) = entry.split_once('=')?;
+        (name == rel).then_some(hash)
+    })
+}
+
 /// A file from the bundle, checked against its embedded SHA-256 so a file
 /// swapped in the unzipped folder (a drive-by download, another process)
 /// is refused rather than imported into WSL or installed on PATH. With no
 /// embedded hashes (a dev build) the file is used as is.
 pub(crate) fn verified(rel: &str) -> io::Result<PathBuf> {
-    let path = bundle().join(rel);
-    let Some(want) = BUNDLE_SHA256.and_then(|m| m.split(';').find_map(|e| e.strip_prefix(rel).and_then(|r| r.strip_prefix('=')))) else {
+    verified_in(&bundle(), rel)
+}
+
+pub(crate) fn verified_in(from: &Path, rel: &str) -> io::Result<PathBuf> {
+    let path = from.join(rel);
+    let Some(want) = bundle_checksum(BUNDLE_SHA256, rel) else {
         // A debug build (plain `cargo build`) has no manifest and uses the
         // file as is. A release must have one: otherwise building kiri-win on
         // its own would quietly skip every bundle check.
@@ -163,14 +174,48 @@ pub(crate) fn verified(rel: &str) -> io::Result<PathBuf> {
         }
         return Err(io::Error::other(format!("this build carries no checksum for {rel}; build the bundle with `cargo xtask windows`")));
     };
+    verify_checksum(&path, rel, want)?;
+    Ok(path)
+}
+
+fn verify_checksum(path: &Path, rel: &str, want: &str) -> io::Result<()> {
     if !path.is_file() {
         return Err(io::Error::other(format!("{rel} is missing from Kiri's folder")));
     }
-    let got = sha256(&path)?;
+    let got = sha256(path)?;
     if got != want {
         return Err(io::Error::other(format!("{rel} in Kiri's folder does not match this build (SHA-256 {got}); download Kiri again")));
     }
-    Ok(path)
+    Ok(())
+}
+
+pub(crate) fn verified_forge(from: &Path) -> io::Result<crate::wslsync::ForgeBundle> {
+    verified_forge_for(from, BUNDLE_SHA256, cfg!(debug_assertions))
+}
+
+fn verified_forge_for(from: &Path, manifest: Option<&'static str>, development: bool) -> io::Result<crate::wslsync::ForgeBundle> {
+    use crate::wslsync::ForgeBundle;
+
+    let rel = "kiri-forge";
+    let path = from.join(rel);
+    if let Some(hash) = bundle_checksum(manifest, rel) {
+        verify_checksum(&path, rel, hash)?;
+        Ok(ForgeBundle::Checked(hash))
+    } else if development && manifest.is_none() && path.is_file() {
+        Ok(ForgeBundle::Development)
+    } else {
+        Ok(ForgeBundle::Omitted)
+    }
+}
+
+pub(crate) fn verified_admin() -> io::Result<(PathBuf, String)> {
+    let rel = "kiri-admin.ps1";
+    let path = verified(rel)?;
+    let hash = match bundle_checksum(BUNDLE_SHA256, rel) {
+        Some(hash) => hash.to_owned(),
+        None => sha256(&path)?,
+    };
+    Ok((path, hash))
 }
 
 /// Where kiri-win was started from: the unzipped bundle on first run. Debug
@@ -617,16 +662,10 @@ pub(crate) fn sha256(path: &Path) -> io::Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Runs kiri-admin.ps1 (contrib/windows, installed beside this exe) with
-/// `args` in an elevated PowerShell (Windows asks for approval) and returns
-/// its exit code; a refusal is "cancelled". A script file checked against
-/// this build's SHA-256, not script text in this binary run with
-/// -EncodedCommand: an elevated, hidden PowerShell fed an encoded script is
-/// what malware droppers do, and Defender quarantined kiri-win.exe 0.1.7 as
-/// Trojan:Win32/Bearfoos.A!ml for carrying it.
-fn elevated(args: &[&str]) -> io::Result<i32> {
-    let script = verified("kiri-admin.ps1")?;
-    match crate::win::elevated_script(&script, args) {
+/// Runs the verified admin helper after Windows asks for approval.
+fn elevated(action: crate::win::AdminAction<'_>) -> io::Result<i32> {
+    let (script, hash) = verified_admin()?;
+    match crate::win::elevated_script(&script, &hash, action) {
         // As before: anything that kept it from starting reads as declined.
         Err(e) => {
             crate::serve::log(&format!("setup: the elevated PowerShell did not start ({e})"));
@@ -657,10 +696,12 @@ fn admin_wsl_failed(code: i32) -> Option<String> {
 
 /// Step 1's elevated run: with WSL's installer when WSL is not installed,
 /// or, when wsl.exe answers already, its optional components alone.
-fn admin_args(msi: Option<&str>) -> Vec<&str> {
+fn admin_action(msi: Option<&str>) -> crate::win::AdminAction<'_> {
+    use crate::win::AdminAction;
+
     match msi {
-        Some(msi) => vec!["-Wsl", "-Msi", msi, "-Sha256", WSL_MSI.sha256],
-        None => vec!["-Components"],
+        Some(msi) => AdminAction::Wsl { msi, sha256: WSL_MSI.sha256 },
+        None => AdminAction::Components,
     }
 }
 
@@ -700,7 +741,7 @@ fn install_wsl() -> io::Result<()> {
     // on a copy the user cannot touch, and requires it to be Microsoft-signed,
     // before running it; its exit codes are read below.
     let msi_path = msi.as_ref().map(|m| m.to_string_lossy().into_owned());
-    let code = elevated(&admin_args(msi_path.as_deref()))?;
+    let code = elevated(admin_action(msi_path.as_deref()))?;
     task(approval, "done", &tr("approved"));
     match code {
         0 | 3010 => {}
@@ -800,13 +841,12 @@ fn install_linux(kind: &str) -> io::Result<()> {
         };
         task(1, "active", "");
         // The engine binaries install.sh copies are checked too.
-        verified("kiri")?;
-        verified("kiri-init")?;
-        if bundle().join("kiri-forge").is_file() {
-            verified("kiri-forge")?;
-        }
-        let install = to_wsl(&distro, &verified("install.sh")?)?;
-        wsl_ok(quiet("wsl.exe").args(["-d", &distro, "-u", "root", "-e", "sh", &install]))?;
+        let from = bundle();
+        verified_in(&from, "kiri")?;
+        verified_in(&from, "kiri-init")?;
+        let forge = verified_forge(&from)?.install_arg();
+        let install = to_wsl(&distro, &verified_in(&from, "install.sh")?)?;
+        wsl_ok(quiet("wsl.exe").args(["-d", &distro, "-u", "root", "-e", "sh", &install, &forge]))?;
         task(1, "done", "");
         task(2, "done", "");
         distro
@@ -1216,6 +1256,17 @@ pub fn on_message(msg: &str) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn optional_forge_requires_an_exact_manifest_entry() {
+        use super::{verified_forge_for, Path};
+        use crate::wslsync::ForgeBundle;
+
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/windows");
+        assert_eq!(verified_forge_for(&from, Some("kiri-forge.exe=hash;kiri=hash"), false).unwrap(), ForgeBundle::Omitted);
+        let missing = verified_forge_for(&from, Some("kiri=hash;kiri-forge=hash"), false).unwrap_err();
+        assert_eq!(missing.to_string(), "kiri-forge is missing from Kiri's folder");
+    }
+
+    #[test]
     fn wsl_output_is_read_in_any_language() {
         let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
         // WSL appends an ASCII `Wsl/...` code to its errors in every
@@ -1388,9 +1439,10 @@ mod tests {
 
     #[test]
     fn step_one_turns_on_the_components_alone_for_an_installed_wsl() {
-        use super::{admin_args, restart_after_admin, step_from, Saved, Wsl, COMPONENTS_STILL_OFF};
-        assert_eq!(admin_args(None), ["-Components"]);
-        assert_eq!(admin_args(Some(r"C:\wsl.msi")), ["-Wsl", "-Msi", r"C:\wsl.msi", "-Sha256", super::WSL_MSI.sha256]);
+        use super::{admin_action, restart_after_admin, step_from, Saved, Wsl, COMPONENTS_STILL_OFF};
+        use crate::win::AdminAction;
+        assert_eq!(admin_action(None), AdminAction::Components);
+        assert_eq!(admin_action(Some(r"C:\wsl.msi")), AdminAction::Wsl { msi: r"C:\wsl.msi", sha256: super::WSL_MSI.sha256 });
 
         let ready = || "engine";
         let never = |_: u64| false;

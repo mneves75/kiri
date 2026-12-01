@@ -1,14 +1,11 @@
 # The steps of Kiri on Windows that need an administrator, run elevated by
 # kiri-win (crates/kiri-win/src/setup.rs and dns.rs): Windows asks for an
 # administrator's approval first. Installed beside kiri-win.exe, which checks
-# it against the SHA-256 it was built with and runs
-#   powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File kiri-admin.ps1 -Wsl -Msi <wsl .msi> -Sha256 <hex>
-#   powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File kiri-admin.ps1 -Components
-#   powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File kiri-admin.ps1 -Dns -Suffix kiri.local [-Off]
-# A script file with parameters, not script text in kiri-win.exe handed to
-# PowerShell encoded: an elevated, hidden PowerShell fed an encoded script
-# is what malware droppers do, and Defender's heuristics quarantined a
-# kiri-win.exe that carried that (as update.rs says of kiri.ps1 -Update).
+# the file against the build's SHA-256. Elevated PowerShell checks the bytes
+# it reads again before invoking them with one of these sets of arguments:
+#   -Wsl -Msi <wsl .msi> -Sha256 <hex>
+#   -Components
+#   -Dns -Suffix kiri.local [-Off]
 param(
   [switch]$Wsl,
   [switch]$Components,

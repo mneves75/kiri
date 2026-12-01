@@ -1505,21 +1505,29 @@ impl Session {
 
     /// Starts a writer thread for a lane that writes with `write`, and adds it.
     fn add_lane(self: &Arc<Self>, write: impl Fn(&[u8]) -> io::Result<()> + Send + 'static) {
+        let mut list = self.lanes.list.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.lanes.over.load(Ordering::Acquire) {
+            return;
+        }
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(LANE_QUEUE);
         let lane = Arc::new(Lane { tx, queued: AtomicUsize::new(0) });
-        let (sess, me) = (self.clone(), lane.clone());
+        // Removing the lane must drop the sender and wake an idle writer.
+        let (sess, me) = (Arc::downgrade(self), Arc::downgrade(&lane));
         let spawned = std::thread::Builder::new().name("share-lane-out".into()).spawn(move || {
             while let Ok(f) = rx.recv() {
+                let Some(me) = me.upgrade() else { break };
                 let r = write(&f);
                 me.queued.fetch_sub(f.len(), Ordering::Relaxed);
                 if r.is_err() {
-                    sess.lost_lane();
+                    if let Some(sess) = sess.upgrade() {
+                        sess.lost_lane();
+                    }
                     break;
                 }
             }
         });
-        if spawned.is_ok() && !self.lanes.over.load(Ordering::Acquire) {
-            self.lanes.list.lock().unwrap_or_else(PoisonError::into_inner).push(lane);
+        if spawned.is_ok() {
+            list.push(lane);
         }
     }
 
@@ -1542,10 +1550,13 @@ impl Session {
     fn run_lane(self: Arc<Self>, key: &str) {
         let Ok((sock, conn)) = dial(&self.srv, proto::ALPN) else { return };
         let (Ok(mut reader), Ok(keep)) = (sock.try_clone(), sock.try_clone()) else { return };
-        if self.lanes.over.load(Ordering::Acquire) {
-            return;
+        {
+            let mut socks = self.lanes.socks.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.lanes.over.load(Ordering::Acquire) {
+                return;
+            }
+            socks.push(keep);
         }
-        self.lanes.socks.lock().unwrap_or_else(PoisonError::into_inner).push(keep);
         let _ = reader.set_read_timeout(Some(IDLE));
         let conn = Arc::new((Mutex::new(conn), sock));
         let mut join = Vec::new();
@@ -2955,14 +2966,12 @@ mod tests {
         assert!(notice.contains("\\x1b") && notice.contains("\\x0d"), "{notice:?}");
     }
 
-    #[test]
-    fn share_session_enforces_max_streams_and_rejects_duplicate_stream_ids() {
-        // Build a minimal Session backed by a dummy loopback socket to test stream cap & dedup.
+    fn test_session() -> (Session, TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let accept = std::thread::spawn(move || listener.accept().unwrap().0);
         let sock = TcpStream::connect(addr).unwrap();
-        let _peer = accept.join().unwrap();
+        let peer = accept.join().unwrap();
         let tls_cfg = tls_config(b"http/1.1").unwrap();
         let conn = rustls::ClientConnection::new(tls_cfg, ServerName::try_from("localhost").unwrap()).unwrap();
         let sess = Session {
@@ -2977,6 +2986,31 @@ mod tests {
             srv: Server { host: "localhost".into(), port: 443, dial: "127.0.0.1:443".into() },
             lanes: Lanes::default(),
         };
+        (sess, peer)
+    }
+
+    #[test]
+    fn stopping_share_releases_an_idle_lane_writer() {
+        let (sess, _peer) = test_session();
+        let sess = Arc::new(sess);
+        let (wrote, writes) = mpsc::channel();
+        sess.add_lane(move |bytes| {
+            let _ = wrote.send(bytes.to_vec());
+            Ok(())
+        });
+        assert!(sess.lanes.pick().unwrap().send(b"frame".to_vec()));
+        let timeout = Duration::from_secs(2);
+        assert_eq!(writes.recv_timeout(timeout).unwrap().as_slice(), b"frame");
+
+        sess.end_all();
+        assert_eq!(writes.recv_timeout(timeout), Err(mpsc::RecvTimeoutError::Disconnected));
+        sess.add_lane(|_| Ok(()));
+        assert!(sess.lanes.pick().is_none());
+    }
+
+    #[test]
+    fn share_session_enforces_max_streams_and_rejects_duplicate_stream_ids() {
+        let (sess, _peer) = test_session();
 
         let mut rxs = Vec::new();
         for id in 1..=(MAX_STREAMS as u32) {

@@ -10,6 +10,28 @@ use std::sync::{Mutex, TryLockError};
 const KIRI_START: &str = include_str!("../../../contrib/wsl/kiri-linux/kiri-start");
 const WSL_CONF: &str = include_str!("../../../contrib/wsl/kiri-linux/wsl.conf");
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForgeBundle {
+    Omitted,
+    Development,
+    Checked(&'static str),
+}
+
+impl ForgeBundle {
+    fn hash(self) -> Option<&'static str> {
+        match self {
+            Self::Omitted => None,
+            Self::Development => Some(""),
+            Self::Checked(hash) => Some(hash),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn install_arg(self) -> String {
+        self.hash().map_or_else(|| "--without-forge".to_owned(), |hash| format!("--forge={hash}"))
+    }
+}
+
 /// The script, run in WSL as root, that makes the engine in /usr/local/bin
 /// (where both distros keep it: kiri-start, install.sh) the one in the
 /// Windows folder `from`, and in Kiri Linux (`kiri_linux`) its kiri-start
@@ -19,20 +41,33 @@ const WSL_CONF: &str = include_str!("../../../contrib/wsl/kiri-linux/wsl.conf");
 /// once never write into one); it prints "copied" when anything was. Any
 /// step that fails ends it, exit 1 and why on stderr. `root` is "" but in
 /// tests.
-pub fn sync_script(from: &Path, root: &str, kiri_linux: bool) -> String {
+pub(crate) fn sync_script(from: &Path, root: &str, kiri_linux: bool, forge: ForgeBundle) -> String {
     let win = |f: &str| sh_quote(&from.join(f).to_string_lossy().replace('\\', "/"));
     let (bin, conf) = (sh_quote(&format!("{root}/usr/local/bin")), sh_quote(&format!("{root}/etc/wsl.conf")));
     let mut s = format!(
         "d=/tmp/kiri-sync.$$; trap 'rm -f $d.*' EXIT; c=0; \
          fail() {{ echo \"$1\" >&2; exit 1; }}; \
-         put() {{ [ ! -L \"$2\" ] && cmp -s \"$1\" \"$2\" && return 0; cp -f \"$1\" \"$2.new.$$\" && chmod \"$3\" \"$2.new.$$\" && mv -f \"$2.new.$$\" \"$2\" && c=1 || {{ rm -f \"$2.new.$$\"; fail \"could not put $2 into WSL\"; }}; }}; \
-         put \"$(wslpath -a {})\" {bin}/kiri 755; put \"$(wslpath -a {})\" {bin}/kiri-init 755; \
-         f_forge=\"$(wslpath -a {})\"; if [ -f \"$f_forge\" ]; then put \"$f_forge\" {bin}/kiri-forge 755; elif [ ! -e {bin}/kiri-forge ] && [ ! -L {bin}/kiri-forge ]; then ln -s kiri {bin}/kiri-forge && c=1; fi; \
-         if [ ! -e {bin}/kfg ] && [ ! -L {bin}/kfg ]; then ln -s kiri-forge {bin}/kfg && c=1; fi; ",
+         put() {{ \
+             if [ ! -L \"$2\" ]; then \
+                 if [ -z \"${{4-}}\" ]; then cmp -s \"$1\" \"$2\" && return 0; \
+                 elif [ -f \"$2\" ]; then got=$(sha256sum <\"$2\") && [ \"${{got%% *}}\" = \"$4\" ] && return 0; fi; \
+             fi; \
+             tmp=\"$2.new.$$\"; cp -f \"$1\" \"$tmp\" || {{ rm -f \"$tmp\"; fail \"could not put $2 into WSL\"; }}; \
+             if [ -n \"${{4-}}\" ]; then \
+                 got=$(sha256sum <\"$tmp\") && [ \"${{got%% *}}\" = \"$4\" ] || {{ rm -f \"$tmp\"; fail 'kiri-forge checksum mismatch in WSL'; }}; \
+             fi; \
+             chmod \"$3\" \"$tmp\" && mv -f \"$tmp\" \"$2\" && c=1 || {{ rm -f \"$tmp\"; fail \"could not put $2 into WSL\"; }}; \
+         }}; \
+         put \"$(wslpath -a {})\" {bin}/kiri 755; put \"$(wslpath -a {})\" {bin}/kiri-init 755; ",
         win("kiri"),
-        win("kiri-init"),
-        win("kiri-forge")
+        win("kiri-init")
     );
+    if let Some(hash) = forge.hash() {
+        s += &format!("put \"$(wslpath -a {})\" {bin}/kiri-forge 755 {}; ", win("kiri-forge"), sh_quote(hash));
+    } else {
+        s += &format!("if [ ! -e {bin}/kiri-forge ] && [ ! -L {bin}/kiri-forge ]; then ln -s kiri {bin}/kiri-forge && c=1; fi; ");
+    }
+    s += &format!("if [ ! -e {bin}/kfg ] && [ ! -L {bin}/kfg ]; then ln -s kiri-forge {bin}/kfg && c=1; fi; ");
     if kiri_linux {
         // As base64, decoded there: the newlines, quotes and `$` of a
         // script passed as they are would rely on how wsl.exe carries an
@@ -112,7 +147,7 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for c in bytes.chunks(3) {
@@ -471,7 +506,7 @@ mod tests {
         std::fs::write(tools.join("wslpath"), "#!/bin/sh\n[ \"$1\" = -a ] && shift\necho \"$1\"\n").unwrap();
         std::fs::set_permissions(tools.join("wslpath"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap_or_default());
-        let script = sync_script(&from, &root.to_string_lossy(), true);
+        let script = sync_script(&from, &root.to_string_lossy(), true, ForgeBundle::Omitted);
         let run = || Command::new("sh").args(["-c", &script]).env("PATH", &path).output().unwrap();
         let out = run();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -489,21 +524,34 @@ mod tests {
         assert_eq!(left.len(), 5, "{left:?}");
         assert_eq!(std::fs::read_link(root.join("usr/local/bin/kiri-forge")).unwrap(), std::path::Path::new("kiri"));
         assert_eq!(std::fs::read_link(root.join("usr/local/bin/kfg")).unwrap(), std::path::Path::new("kiri-forge"));
-        // Everything is this version's now: nothing copied.
+        // A bundle without Forge must ignore a file of that name appearing later.
+        std::fs::write(from.join("kiri-forge"), "bundled forge").unwrap();
         let out = run();
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "");
+        assert_eq!(std::fs::read_link(root.join("usr/local/bin/kiri-forge")).unwrap(), Path::new("kiri"));
         // Ubuntu's: the binaries only, including bundled kiri-forge when present.
         std::fs::write(from.join("kiri"), "newer kiri").unwrap();
-        std::fs::write(from.join("kiri-forge"), "bundled forge").unwrap();
         std::fs::write(root.join("usr/local/bin/kiri-start"), "keep").unwrap();
-        let out = Command::new("sh").args(["-c", &sync_script(&from, &root.to_string_lossy(), false)]).env("PATH", &path).output().unwrap();
-        assert!(out.status.success());
+        let forge = ForgeBundle::Checked("fce8714c65745f688f7c7e07d9554a2f337ab9a7b4a81ff4e3d7c001b8f2a6a2");
+        let script = sync_script(&from, &root.to_string_lossy(), false, forge);
+        let run = || Command::new("sh").args(["-c", &script]).env("PATH", &path).output().unwrap();
+        let out = run();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(
             (read("usr/local/bin/kiri").as_str(), read("usr/local/bin/kiri-forge").as_str(), read("usr/local/bin/kiri-start").as_str()),
             ("newer kiri", "bundled forge", "keep")
         );
         assert_eq!(mode("usr/local/bin/kiri-forge"), 0o755);
+        let out = run();
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty());
+        std::fs::write(root.join("usr/local/bin/kiri-forge"), "old forge").unwrap();
+        std::fs::write(from.join("kiri-forge"), "unexpected forge").unwrap();
+        let out = run();
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "kiri-forge checksum mismatch in WSL");
+        assert_eq!(read("usr/local/bin/kiri-forge"), "old forge");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -537,7 +585,7 @@ mod tests {
                     let _ = std::fs::remove_file(&f);
                 }
             }
-            let out = Command::new("sh").args(["-c", &sync_script(&from, &root.to_string_lossy(), true)]).env("PATH", &path).output().unwrap();
+            let out = Command::new("sh").args(["-c", &sync_script(&from, &root.to_string_lossy(), true, ForgeBundle::Omitted)]).env("PATH", &path).output().unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             std::fs::read_to_string(&f).unwrap()
         };
@@ -571,7 +619,7 @@ mod tests {
         let tools = path.split(':').next().unwrap();
         std::fs::write(format!("{tools}/base64"), "#!/bin/sh\nexit 1\n").unwrap();
         std::fs::set_permissions(format!("{tools}/base64"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let out = Command::new("sh").args(["-c", &sync_script(&from, &root.to_string_lossy(), true)]).env("PATH", &path).output().unwrap();
+        let out = Command::new("sh").args(["-c", &sync_script(&from, &root.to_string_lossy(), true, ForgeBundle::Omitted)]).env("PATH", &path).output().unwrap();
         assert_eq!(out.status.code(), Some(1));
         assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "could not decode kiri-start in WSL");
         assert!(!root.join("usr/local/bin/kiri-start").exists());
@@ -583,7 +631,7 @@ mod tests {
     #[test]
     fn the_script_has_no_backslash() {
         assert!(!KIRI_START.contains('\\'));
-        assert!(!sync_script(Path::new("C:/Users/x/AppData/Local/Kiri"), "", true).contains('\\'));
+        assert!(!sync_script(Path::new("C:/Users/x/AppData/Local/Kiri"), "", true, ForgeBundle::Development).contains('\\'));
     }
 
     #[test]
@@ -857,6 +905,6 @@ mod ro_tests {
             assert!(valid_distro_name(good), "expected true for {good:?}");
         }
         assert_eq!(parse_enabled_distros(br#"{"distros":["Ubuntu","--shutdown","bad:name","NixOS"]}"#), vec!["Ubuntu".to_owned(), "NixOS".to_owned()]);
-        assert!(!sync_script(Path::new("C:/Users/x/AppData/Local/Kiri"), "", true).contains('\\'));
+        assert!(!sync_script(Path::new("C:/Users/x/AppData/Local/Kiri"), "", true, ForgeBundle::Omitted).contains('\\'));
     }
 }

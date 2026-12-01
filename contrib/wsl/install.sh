@@ -9,9 +9,30 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 install -m 755 "$here/kiri" "$here/kiri-init" /usr/local/bin/
-if [ -x "$here/kiri-forge" ]; then
-  install -m 755 "$here/kiri-forge" /usr/local/bin/
-elif [ ! -e /usr/local/bin/kiri-forge ] && [ ! -L /usr/local/bin/kiri-forge ]; then
+case ${1-} in
+  --without-forge) ;;
+  --forge=*)
+    want=${1#--forge=}
+    tmp=$(mktemp /usr/local/bin/.kiri-forge.XXXXXX)
+    trap 'rm -f "$tmp"' EXIT
+    install -m 755 "$here/kiri-forge" "$tmp"
+    if [ -n "$want" ]; then
+      got=$(sha256sum <"$tmp")
+      if [ "${got%% *}" != "$want" ]; then
+        echo 'kiri-forge checksum mismatch in WSL' >&2
+        exit 1
+      fi
+    fi
+    mv -f "$tmp" /usr/local/bin/kiri-forge
+    trap - EXIT
+    ;;
+  *)
+    if [ -x "$here/kiri-forge" ]; then
+      install -m 755 "$here/kiri-forge" /usr/local/bin/
+    fi
+    ;;
+esac
+if [ ! -e /usr/local/bin/kiri-forge ] && [ ! -L /usr/local/bin/kiri-forge ]; then
   ln -s kiri /usr/local/bin/kiri-forge
 fi
 if [ ! -e /usr/local/bin/kfg ] && [ ! -L /usr/local/bin/kfg ]; then
