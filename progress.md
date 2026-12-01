@@ -11,3 +11,6 @@
 - The audit identified and the branch addressed Share teardown and cancellation, relay response preservation after a terminal error, and Windows helper and Forge integrity. Independent source review confirmed the Windows fixes. Windows runtime checks remain pending.
 - On the integrated macOS tree, 1,301 unit tests passed and four focused Chrome files passed 35 assertions. Corrected the Buildx integration fixture so it keeps a writable temporary directory after clearing the child environment. Retesting.
 - The standard audit recorded 13 units. Four lacked independent baseline review, and two require native Windows observations. Audit coverage is partial.
+- The Windows target and test sources cross-checked with `cargo check`. Native Windows behavior remains unverified.
+- Two later lifecycle corrections release a failed storage reservation and prevent reuse of a partially configured bind. The storage regression passed, and both guest regression tests passed inside the disposable VM.
+- The broader browser runner started 77 files and printed 216 pass entries with zero recorded failures before it was stopped during page compaction. The four focused Mac cases passed in full.

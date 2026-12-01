@@ -2,7 +2,7 @@
   "candidate": {
     "installed_parent": "b95bdcb5b1d2fea9ae04027a04c0a15d689314ce",
     "fork_parent": "6d0c7a56648ebd1ed6117de07963f7c4acc86b90",
-    "revision": "8f3ccbf27aea6f04ebbe8b7ca45033acc19024e0",
+    "revision": "cbc044bf85475fec44f1e932e7b037f4fa37c018",
     "version": "0.3.1"
   },
   "checks": {
@@ -42,7 +42,14 @@
         "forge-update.js",
         "csp.js",
         "compose-review.js"
-      ]
+      ],
+      "full_suite": {
+        "status": "partial",
+        "files_started": 77,
+        "pass_entries": 216,
+        "failure_entries": 0,
+        "reason": "Stopped during page compaction."
+      }
     },
     "guest_protocol": {
       "status": "passed_on_integration",
@@ -70,6 +77,27 @@
     "windows_runtime": {
       "status": "not_run",
       "reason": "Native Windows UAC, Defender, and WSL were unavailable."
+    },
+    "windows_compile": {
+      "status": "passed",
+      "target": "x86_64-pc-windows-gnu",
+      "command": "cargo check --offline --locked -p kiri-win --tests --target x86_64-pc-windows-gnu"
+    },
+    "guest_mount_rollback": {
+      "status": "passed",
+      "target": "aarch64-unknown-linux-musl",
+      "runner": "isolated macOS Kiri VM",
+      "tests": [
+        "failed_bind_remount_detaches_the_incomplete_mount",
+        "an_existing_bind_must_keep_requested_access_restrictions"
+      ]
+    },
+    "storage_reservation": {
+      "status": "passed",
+      "command": "cargo test --offline --locked -p kiri --bin kiri failed_move_releases_the_reservation_and_records_the_error"
+    },
+    "release_bundle": {
+      "status": "in_progress"
     }
   }
 }
